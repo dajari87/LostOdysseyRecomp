@@ -1,36 +1,17 @@
 ---
-name: Bug report
-about: Report a crash, gameplay, audio, or visual issue
-title: "[Bug] "
-labels: ''
-assignees: ''
+name: PC issue
+about: Report an issue in PC Performance Edition
+title: "[PC] "
 ---
 
-## Log
+## What happened?
 
-Attach the latest log from the affected run. Logs are in the **`logs` folder inside your game folder** (for example, `logs/runtime-<timestamp>.log`). Include the complete file, not just a screenshot or a few lines. For a visual issue, a screenshot or video helps too.
+Describe the expected result, actual result and where it occurred. If Windows or a driver displayed a timeout, include the message and stop. Do not repeat the crash to collect logs.
 
-If no log was created, say so here.
+## Environment
 
-<!-- Drag and drop files here. -->
+Build or commit, Windows build, CPU, GPU, graphics driver, rendering backend, game region and disc number.
 
-## Description
+## Optional evidence
 
-Describe what went wrong and how often it happens.
-
-## Steps to reproduce
-
-1.
-2.
-3.
-
-Map name/ID or story progress, if known:
-
-## Expected and actual behavior
-
-- Expected:
-- Actual:
-
-## Additional context
-
-<!-- Optional: mods or settings you changed. -->
+Share only relevant log lines after removing personal paths, names and identifiers. Do not upload game content, keys, saves, crash dumps or shader caches.

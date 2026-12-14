@@ -8,7 +8,7 @@
 // stepping) together with the host symbol and a guest back trace. Used to find
 // who overwrites GPU command memory.
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(LO_OFFLINE_BUILD)
 #include <dbghelp.h>
 
 static uint8_t* s_watchPage = nullptr;

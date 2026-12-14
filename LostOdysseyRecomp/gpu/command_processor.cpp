@@ -14,6 +14,8 @@
 #include "shader_identity.h"
 #include <debug/frame_timing.h>
 #include <cpu/guest_thread.h>
+#include <cstdlib>
+#include <cstring>
 #include <kernel/memory.h>
 #include <kernel/function.h>
 #include <os/logger.h>
@@ -640,6 +642,14 @@ namespace gpu
         const uint64_t dirty = std::exchange(m_commandConstantDirty[bank], 0) |
             (m_constantDirty[bank].load(std::memory_order_relaxed)
                 ? m_constantDirty[bank].exchange(0, std::memory_order_acquire) : 0);
+        static const bool r8ConstFastPath = [] {
+            const char* sub = std::getenv("LO_VK_R8_DRAW_OPT");
+            if (sub && sub[0] != '\0') return std::strcmp(sub, "0") != 0;
+            const char* master = std::getenv("LO_VK_R8_OPT");
+            return !master || master[0] == '\0' || std::strcmp(master, "0") != 0;
+        }();
+        if (r8ConstFastPath && !dirty && !checkMmio && snapshot.valid)
+            return 0;
         return UpdateConstantBankSnapshot(snapshot, m_registers.data() + first,
             static_cast<const uint32_t*>(g_memory.Translate(MMIO_BASE + first * 4)), dirty, checkMmio);
     }

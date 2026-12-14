@@ -852,7 +852,7 @@ void RunPrepareContentTest()
         return install::prepare_content::Run(request, exe, progress, errors, cancel);
     };
     install::prepare_content::Request request{{source}, destination};
-    Require(run(request) == 0, "headless import failed: " + errors.str());
+    const auto firstRun = run(request); Require(firstRun == 0, "headless import failed: " + errors.str());
     Require(fs::exists(destination / "disc1/default.xex") && fs::exists(destination / "disc2/default.xex"),
             "headless import did not publish both discs");
     Require(fs::exists(destination / "dlc"), "headless import omitted DLC");
@@ -1204,3 +1204,4 @@ int main(int argc, char** argv)
     std::cout << "\nALL LO_IMPORT_GAME_TEST CHECKS PASSED!" << std::endl;
     return 0;
 }
+

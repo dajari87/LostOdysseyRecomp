@@ -23,7 +23,9 @@
 #include <stdafx.h>
 #include "language_trace.h"
 #include <apu/audio.h>
+#if !defined(LO_OFFLINE_BUILD)
 #include <updater/shader_pack_download.h>
+#endif
 #include <hid/hid.h>
 #include <hid/glyph_atlases.h>
 #if !LO_PLATFORM_ANDROID && !defined(__SWITCH__) && !defined(__NX__) && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
@@ -1167,6 +1169,9 @@ std::wstring DlssNotice()
 }
 bool SystemRowHidden(int r)
 {
+#if defined(LO_OFFLINE_BUILD)
+    if (r == SystemUpdatesRow || r == SystemDiscordStatusRow || r == SystemCollectionRow || r == SystemShaderBundleRow) return true;
+#endif
 #if LO_PLATFORM_ANDROID || defined(__SWITCH__) || defined(__NX__) || !(defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
     return r == SystemDiscordStatusRow || r == SystemAddToSteamRow;
 #else
@@ -1659,6 +1664,7 @@ void Publish(uint8_t *base, uint32_t config)
         addChoices(L"Game language", L"遊戲語言", std::move(gameLanguages),
                    GameLanguageChoiceIndex(gameLanguageChoices, edit.gameLanguage, edit.gameLanguagePack));
         addChoices(L"Automatic updates", L"自動更新", onOff(), edit.automaticUpdates ? 0 : 1);
+        next.rows.back().hidden = SystemRowHidden(SystemUpdatesRow);
         addChoices(L"Discord status", L"Discord 狀態", onOff(), edit.discordStatus ? 0 : 1);
         next.rows.back().hidden = SystemRowHidden(SystemDiscordStatusRow);
         addChoices(L"Debug log", L"除錯日誌", onOff(), edit.debugLog ? 0 : 1);
@@ -1669,12 +1675,14 @@ void Publish(uint8_t *base, uint32_t config)
         next.rows.push_back({os::log_collection::Label(edit.uiLanguage),
             !logUpload ? Tr(L"Windows only", L"僅限 Windows") : os::log_collection::Enabled() ? Tr(L"On", L"開") : Tr(L"Off", L"關"),
             logUpload, {}, 0});
+        next.rows.back().hidden = SystemRowHidden(SystemCollectionRow);
         addAction(L"Mods", L"Mod", Tr(L"Open", L"開啟"));
         next.rows.back().pageEntry = true;
         addAction(L"Import discs & DLC", L"匯入光碟與 DLC", Tr(L"Open", L"開啟"));
         addAction(L"Add to Steam", L"加入 Steam", Tr(L"Add", L"加入"));
         next.rows.back().hidden = SystemRowHidden(SystemAddToSteamRow);
         addAction(L"Shader bundle", L"著色器包", Tr(L"Download again", L"重新下載"));
+        next.rows.back().hidden = SystemRowHidden(SystemShaderBundleRow);
         addAction(L"Prepare shaders again", L"重新準備著色器", Tr(L"Prepare again", L"重新準備"));
         addAction(L"Save settings", L"儲存設定", Tr(L"Save", L"儲存"));
     }
@@ -1730,7 +1738,7 @@ void Publish(uint8_t *base, uint32_t config)
     if (tab == 3 && row == SystemAddToSteamRow && status.empty())
         next.help = Tr(L"Adds the game to your Steam library with artwork. Close Steam first. Add it again if you move the game.",
                        L"將遊戲與圖片加入 Steam 收藏庫。請先關閉 Steam。移動遊戲後請再次加入。");
-    if (tab == 3 && row == SystemShaderBundleRow)
+    if (tab == 3 && row == SystemShaderBundleRow && !SystemRowHidden(row))
         next.help = Tr(L"Downloads the shader bundle for your renderer again at the next start, even if one is installed.",
                        L"下次啟動時重新下載目前渲染器的著色器包，即使已經安裝。");
     if (tab == 3 && row == SystemShaderPreparationRow)
@@ -2894,6 +2902,7 @@ PPC_FUNC(sub_822F19B0)
         Publish(base, config);
         return;
     }
+#if !defined(LO_OFFLINE_BUILD)
     if (shaderBundlePrompt)
     {
         if (int selected = mouseDialog.exchange(-1); selected >= 0)
@@ -2923,6 +2932,7 @@ PPC_FUNC(sub_822F19B0)
         Publish(base, config);
         return;
     }
+#endif
     if (shaderPreparationPrompt)
     {
         if (int selected = mouseDialog.exchange(-1); selected >= 0)
@@ -3965,7 +3975,7 @@ PPC_FUNC(sub_822F19B0)
             else LOG_WARNING("Add to Steam: {}", result.detail);
         }
     }
-    if ((input & 0x1000) && tab == 3 && row == SystemShaderBundleRow)
+    if ((input & 0x1000) && tab == 3 && row == SystemShaderBundleRow && !SystemRowHidden(row))
     {
         shaderBundlePrompt = true;
         shaderBundleChoice = 1;
@@ -4529,9 +4539,4 @@ bool settings::DrawMenu(std::vector<uint32_t> &pixels, uint64_t &revision, uint3
     cachedAssets = current.assets;
     revision = current.revision;
     return true;
-}
-
-std::wstring settings::KeyboardKeyName(uint16_t scancode)
-{
-    return Widen(hid::KeyName(scancode));
 }

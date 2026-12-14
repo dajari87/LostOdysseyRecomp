@@ -14,12 +14,7 @@ void ArmGuestWriteWatchpoint(uint32_t address, uint32_t length);
 
 namespace
 {
-bool QueryLifetimeTraceEnabled()
-{
-    // This startup-only diagnostic must not scan the environment on every query.
-    static const bool enabled = getenv("LO_QUERY_TRACE") != nullptr;
-    return enabled;
-}
+constexpr bool QueryLifetimeTraceEnabled() { return false; }
 
 // Physical address of the slot holding a query's first record (query+28,
 // a 0xA0000000/0xE0000000-based guest address).
@@ -73,7 +68,7 @@ PPC_FUNC(sub_823CCCE8)
 
 PPC_FUNC(sub_823CF3F0)
 {
-    static const bool enabled = getenv("LO_QUERY_CALL_TRACE") != nullptr;
+    constexpr bool enabled = false;
     const bool occlusion = ctx.r3.u32 && PPC_LOAD_U32(ctx.r3.u32 + 4) == 9;
     const uint32_t slot = occlusion ? QueryRecordSlot(base, ctx.r3.u32) : 0;
     if (!enabled)

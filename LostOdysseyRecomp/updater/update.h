@@ -53,6 +53,8 @@ std::string_view ReleaseChangelog(const Release &release, uint32_t uiLanguage);
 std::optional<ReleaseAsset> SelectAsset(const Release &release, std::string_view platform,
                                         std::string_view architecture, std::string &error);
 bool IsSafePayloadPath(const std::filesystem::path &path, std::string &error);
+bool IsSafeUpdateDestination(const std::filesystem::path &root, const std::filesystem::path &relative,
+                             std::string &error);
 
 struct StagedUpdate
 {

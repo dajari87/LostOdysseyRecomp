@@ -10,7 +10,8 @@ struct DepthClearRect { int32_t left, top, right, bottom; };
 // Preserve the exact covered area while reducing EDRAM tile clear batches.
 // Only equal-height horizontal spans and equal-width adjacent vertical spans
 // can become one rectangle; a bounding box would incorrectly clear holes.
-inline void CoalesceDepthClearRects(std::vector<DepthClearRect>& rects)
+template <typename Rect>
+inline void CoalesceDepthClearRects(std::vector<Rect>& rects)
 {
     rects.erase(std::remove_if(rects.begin(), rects.end(), [](const auto& r) {
         return r.left >= r.right || r.top >= r.bottom;
@@ -37,6 +38,21 @@ inline void CoalesceDepthClearRects(std::vector<DepthClearRect>& rects)
         } else rects[count++] = r;
     }
     rects.resize(count);
+}
+
+// Compact the owned pending list first so a large union that becomes one span
+// only copies one rectangle into the API's rectangle type. False means no work;
+// an originally empty source still means whole-target clear.
+template<typename SourceRect, typename DestRect>
+inline bool PrepareClearRects(std::vector<SourceRect>& source, std::vector<DestRect>& result,
+    bool compact, bool compactBeforeCopy)
+{
+    const bool hadRects = !source.empty();
+    if (compact && compactBeforeCopy) CoalesceDepthClearRects(source);
+    result.clear();
+    for (const auto& r : source) result.push_back({r.left, r.top, r.right, r.bottom});
+    if (compact && !compactBeforeCopy) CoalesceDepthClearRects(result);
+    return !hadRects || !result.empty();
 }
 
 // Map a rectangle between 32-bit depth views of the same EDRAM base.

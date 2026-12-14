@@ -26,23 +26,24 @@
 #include <os/crash_handler.h>
 #include <os/startup_diagnostics.h>
 #include <cstring>
-#include <iostream>
 #include <ctime>
 #include <chrono>
 #include "settings/first_run.h"
 #include "settings/config.h"
-#include "settings/ini.h"
 #include "settings/game_path.h"
 #include "settings/restart.h"
+#if !defined(LO_OFFLINE_BUILD)
 #include "updater/update.h"
 #include "updater/game_prompt.h"
 #include "updater/shader_pack_download.h"
 #include "updater/pipeline_corpus_download.h"
 #include "updater/apply_mode.h"
+#endif
 #include "version.h"
+#include <iostream>
+#include "install/prepare_content.h"
 #include "install/host.h"
 #include "install/import_game.h"
-#include "install/prepare_content.h"
 #include "install/compaction_prompt.h"
 #include "modding/mod_api.h"
 #include "modding/asset_export.h"
@@ -123,17 +124,10 @@ static void PreferSystemDxgiOnVulkan(const std::filesystem::path& executableDire
     auto configured = settings::Config{}.graphicsBackend;
     std::ifstream input(os::user_paths::SettingsPath());
     for (std::string line; std::getline(input, line);)
-    {
-        const auto equal = line.find('=');
-        if (equal == std::string::npos || settings::ini::Trim(std::string_view(line).substr(0, equal)) != "graphics_backend")
-            continue;
-        const auto digits = settings::ini::Trim(std::string_view(line).substr(equal + 1));
-        uint32_t number = 0;
-        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), number);
-        if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) continue;
-        const auto saved = settings::GraphicsBackend(number);
-        configured = gpu::backend::Known(saved) ? saved : settings::Config{}.graphicsBackend;
-    }
+        if (line.rfind("graphics_backend=", 0) == 0) {
+            const auto saved = settings::GraphicsBackend(std::strtoul(line.c_str() + 17, nullptr, 10));
+            configured = gpu::backend::Known(saved) ? saved : settings::Config{}.graphicsBackend;
+        }
     if (gpu::backend::Requested(configured, getenv("LO_GRAPHICS_API")) != gpu::backend::Backend::Vulkan) return;
     const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     wchar_t loaded[MAX_PATH]{};
@@ -247,7 +241,9 @@ int main(int argc, char* argv[])
         return 1;
 #endif
 #if !LO_PLATFORM_ANDROID && (defined(_WIN32) || defined(__linux__))
+#if !defined(LO_OFFLINE_BUILD)
     if (const auto applyResult = updater::TryRunApplyMode()) return *applyResult;
+#endif
 #ifdef _WIN32
     // A restart child must park before touching logs, settings, profiles,
     // saves, caches, or guest state. Invalid handshake arguments fail closed.
@@ -349,6 +345,7 @@ int main(int argc, char* argv[])
         std::fprintf(stderr, "%s\n", error.what());
         return 2;
     }
+
     // This host-only command reads original artwork from available game data,
     // then exits without an SDL window or GPU (bundled art remains a fallback).
     for (int i = 1; i < argc; ++i)
@@ -395,7 +392,11 @@ int main(int argc, char* argv[])
         std::filesystem::current_path(os::user_paths::ConfigDir(), ec);
     }
     // Info and kernel lines only with the Debug log setting.
+#if defined(LO_OFFLINE_BUILD)
+    os::logger::SetDebugLog(false);
+#else
     os::logger::SetDebugLog(updater::ReadStartupPreferences(os::user_paths::SettingsPath()).debugLog);
+#endif
     // Keep each run separately, including launches without a terminal. Tests
     // can select a path or disable the duplicate sink with LO_LOG_FILE=0.
     std::filesystem::path sessionLog; // default runtime-<digits>.log, for log collection
@@ -460,11 +461,7 @@ int main(int argc, char* argv[])
             cmdline += fmt::format("{}{}", i ? " " : "", argv[i]);
         LOG_INFO("LostOdysseyRecomp starting at {} : {}", stamp, cmdline);
         LOG_NOTICE("source version: {}", lo_version::Source);
-        std::string switches;
-        for (char** e = environ; e && *e; e++)
-            if (strncmp(*e, "LO_", 3) == 0)
-                switches += fmt::format(" {}", *e);
-        LOG_NOTICE("LO_* switches:{}", switches.empty() ? " (none)" : switches.c_str());
+        // no environment switch dump.
     }
     os::diagnostics::LogStartupEnvironment();
 #ifdef _WIN32
@@ -508,7 +505,7 @@ int main(int argc, char* argv[])
         }
     }
 
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+#if !defined(LO_OFFLINE_BUILD) && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
     // Check for a newer runtime before opening the content importer or setup.
     if (!getenv("LO_HEADLESS") && !getenv("LO_BACKGROUND"))
     {
@@ -703,6 +700,7 @@ int main(int argc, char* argv[])
     if (entry == 0)
         return 1;
 
+#if !defined(LO_OFFLINE_BUILD)
     // After the update check and before shader preparation: when no installed
     // distribution pack matches the configured renderer, offer the published one.
     // Android takes the same Vulkan pack as the desktop.
@@ -717,6 +715,16 @@ int main(int argc, char* argv[])
         // The pipeline recipe corpus comes from the same index, on its own thread.
         updater::shader_pack::StartCorpusDownload(settings::GetConfig().automaticUpdates, packRequest.redownload);
     }
+
+#else
+#if defined(LO_PC_FALLBACK)
+    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | offline Windows x64 | x86-64-v2 compatibility");
+#elif defined(LO_PC_ZEN4)
+    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | offline Windows x64 | znver4");
+#else
+    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | offline Windows x64 | x86-64-v3");
+#endif
+#endif
 
     // Exercise the same renderer preparation as ordinary startup, without
     // starting guest threads or opening game saves/profiles. This also provides

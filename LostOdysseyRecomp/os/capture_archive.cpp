@@ -7,6 +7,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(LO_OFFLINE_BUILD)
+#include <memory>
+#define MINIZ_HEADER_FILE_ONLY
+#include "../../tools/XenosRecomp/thirdparty/smol-v/testing/external/miniz/miniz.c"
+#endif
 #elif LO_PLATFORM_POSIX && !LO_PLATFORM_ANDROID
 #include <cerrno>
 #include <fcntl.h>
@@ -65,6 +70,34 @@ namespace os
 
                 if (prepare) prepare(result.directory);
 
+#if defined(LO_OFFLINE_BUILD)
+                // Compress locally without starting a shell. Never replace a racing writer.
+                const auto fail = [] { throw std::system_error(std::make_error_code(std::errc::io_error)); };
+                std::unique_ptr<FILE, decltype(&fclose)> output(_wfopen(temporary.c_str(), L"wbx"), fclose);
+                if (!output) fail();
+                ownsTemporary = true;
+                mz_zip_archive zip{};
+                zip.m_pIO_opaque = output.get();
+                zip.m_pWrite = [](void* ctx, mz_uint64 offset, const void* data, size_t size) -> size_t {
+                    auto* file = static_cast<FILE*>(ctx);
+                    return _fseeki64(file, offset, SEEK_SET) ? 0 : fwrite(data, 1, size, file);
+                };
+                if (!mz_zip_writer_init(&zip, 0)) fail();
+                struct EndWriter {
+                    mz_zip_archive* zip;
+                    ~EndWriter() { mz_zip_writer_end(zip); }
+                } writer{&zip};
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(result.directory)) {
+                    const auto attrs = GetFileAttributesW(entry.path().c_str());
+                    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) fail();
+                    if (entry.is_directory()) continue;
+                    const auto name = entry.path().lexically_relative(result.directory).generic_string();
+                    if (!entry.is_regular_file() || !mz_zip_writer_add_file(&zip, name.c_str(),
+                            entry.path().string().c_str(), nullptr, 0, 6)) fail();
+                }
+                if (!mz_zip_writer_finalize_archive(&zip) || fclose(output.release())) fail();
+                if (!MoveFileW(temporary.c_str(), result.archive.c_str())) throw std::system_error(WindowsError());
+#else
                 // PowerShell single-quoted literals escape only apostrophes.
                 // Use the system executable directly, with no shell expansion.
                 const auto literal = [](const std::wstring& value) {
@@ -112,6 +145,7 @@ namespace os
                 if (!GetExitCodeProcess(process.hProcess, &code)) throw std::system_error(WindowsError());
                 if (code != 0) throw std::system_error(std::make_error_code(std::errc::io_error));
                 std::filesystem::rename(temporary, result.archive);
+#endif
                 result.saved = true;
                 // Recheck the resolved target immediately before recursive removal.
                 if (!IsPlainDirectory(result.directory) || std::filesystem::canonical(result.directory) != expected)

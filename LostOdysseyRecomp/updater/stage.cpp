@@ -1,4 +1,5 @@
 #include "update.h"
+#include "resource_limits.h"
 
 #include <algorithm>
 #include <cctype>
@@ -34,7 +35,7 @@ bool ReadFile(const std::filesystem::path &path, std::vector<unsigned char> &byt
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) { error = "could not open update archive"; return false; }
     const auto length = input.tellg();
-    if (length <= 0 || uint64_t(length) > 2ull * 1024 * 1024 * 1024)
+    if (length <= 0 || uint64_t(length) > limits::Download)
     {
         error = "update archive has an invalid size";
         return false;
@@ -49,15 +50,25 @@ bool ReadFile(const std::filesystem::path &path, std::vector<unsigned char> &byt
 bool WriteExtracted(mz_zip_archive &archive, mz_uint index, const std::filesystem::path &destination,
                     std::string &error)
 {
-    size_t size = 0;
-    void *memory = mz_zip_reader_extract_to_heap(&archive, index, &size, 0);
-    if (!memory) { error = "ZIP entry extraction or CRC validation failed"; return false; }
+    mz_zip_archive_file_stat stat{};
+    if (!mz_zip_reader_file_stat(&archive, index, &stat) || stat.m_uncomp_size > limits::Entry)
+    { error = "ZIP payload exceeds its expanded size limit"; return false; }
     std::error_code filesystemError;
     std::filesystem::create_directories(destination.parent_path(), filesystemError);
-    if (filesystemError) { mz_free(memory); error = "could not create staging directory"; return false; }
+    if (filesystemError) { error = "could not create staging directory"; return false; }
     std::ofstream output(destination, std::ios::binary | std::ios::trunc);
-    if (size) output.write(static_cast<const char *>(memory), std::streamsize(size));
-    mz_free(memory);
+    if (!output) { error = "could not write staged payload"; return false; }
+    struct Sink { std::ofstream& output; uint64_t written = 0, limit; } sink{output, 0, stat.m_uncomp_size};
+    const auto write = [](void* context, mz_uint64 offset, const void* data, size_t size) -> size_t {
+        auto& sink = *static_cast<Sink*>(context);
+        if (offset != sink.written || sink.written > sink.limit || size > sink.limit - sink.written) return 0;
+        sink.output.write(static_cast<const char*>(data), std::streamsize(size));
+        if (!sink.output) return 0;
+        sink.written += size;
+        return size;
+    };
+    if (!mz_zip_reader_extract_to_callback(&archive, index, write, &sink, 0) || sink.written != sink.limit)
+    { error = "ZIP entry extraction or CRC validation failed"; return false; }
     output.flush();
     if (!output) { error = "could not write staged payload"; return false; }
     return true;
@@ -67,6 +78,9 @@ bool WriteExtracted(mz_zip_archive &archive, mz_uint index, const std::filesyste
 bool StageArchive(const std::filesystem::path &archivePath, const std::filesystem::path &operationRoot,
                   std::string_view expectedVersion, StagedUpdate &update, std::string &error)
 {
+    try {
+    const auto expected = ParseVersion(expectedVersion);
+    if (!expected) { error = "expected update version is invalid"; return false; }
     std::vector<unsigned char> archiveBytes;
     if (!ReadFile(archivePath, archiveBytes, error)) return false;
     mz_zip_archive archive{};
@@ -81,6 +95,7 @@ bool StageArchive(const std::filesystem::path &archivePath, const std::filesyste
     std::map<std::string, mz_uint> entries;
     std::string root;
     mz_uint manifestIndex = UINT32_MAX;
+    uint64_t expandedBytes = 0;
     for (mz_uint index = 0; index < count; ++index)
     {
         mz_zip_archive_file_stat stat{};
@@ -111,13 +126,16 @@ bool StageArchive(const std::filesystem::path &archivePath, const std::filesyste
             return false;
         }
         const auto key = Lower(relative);
+        if (!limits::CanExpand(expandedBytes, stat.m_uncomp_size, key == "manifest.json"))
+        { error = "ZIP expanded size exceeds its entry, manifest or total limit"; return false; }
+        expandedBytes += stat.m_uncomp_size;
         if (!entries.emplace(key, index).second) { error = "ZIP contains duplicate payload paths"; return false; }
         if (key == "manifest.json") manifestIndex = index;
     }
     if (manifestIndex == UINT32_MAX) { error = "ZIP does not contain a root manifest.json"; return false; }
     size_t manifestSize = 0;
     void *manifestMemory = mz_zip_reader_extract_to_heap(&archive, manifestIndex, &manifestSize, 0);
-    if (!manifestMemory || manifestSize > 4 * 1024 * 1024)
+    if (!manifestMemory || manifestSize > limits::Manifest)
     {
         if (manifestMemory) mz_free(manifestMemory);
         error = "could not read bounded package manifest";
@@ -127,7 +145,7 @@ bool StageArchive(const std::filesystem::path &archivePath, const std::filesyste
     mz_free(manifestMemory);
     auto manifest = ParsePackageManifest(manifestText, error);
     if (!manifest || manifest->developmentBuild || !ParseVersion(manifest->version) ||
-        CompareVersions(*ParseVersion(manifest->version), *ParseVersion(expectedVersion)) != 0)
+        CompareVersions(*ParseVersion(manifest->version), *expected) != 0)
     {
         if (error.empty()) error = "archive manifest version/build does not match the selected release";
         return false;
@@ -147,10 +165,12 @@ bool StageArchive(const std::filesystem::path &archivePath, const std::filesyste
         const auto found = entries.find(key);
         if (found == entries.end()) { error = "manifest payload is absent from ZIP: " + key; return false; }
         const auto destination = stageRoot / file.path;
+        if (!IsSafeUpdateDestination(stageRoot, file.path, error)) return false;
         if (!WriteExtracted(archive, found->second, destination, error)) return false;
     }
     // The manifest participates in the same replacement and rollback transaction.
     const auto manifestDestination = stageRoot / "manifest.json";
+    if (!IsSafeUpdateDestination(stageRoot, "manifest.json", error)) return false;
     if (!WriteExtracted(archive, manifestIndex, manifestDestination, error)) return false;
     manifest->files.push_back({"manifest.json"});
     update.version = manifest->version;
@@ -160,5 +180,9 @@ bool StageArchive(const std::filesystem::path &archivePath, const std::filesyste
     update.runnerPath = operationRoot / "LostOdysseyUpdater-runner.exe";
     update.files = std::move(manifest->files);
     return true;
+    } catch (const std::exception& exception) {
+        error = std::string("update archive rejected: ") + exception.what();
+        return false;
+    }
 }
 } // namespace updater

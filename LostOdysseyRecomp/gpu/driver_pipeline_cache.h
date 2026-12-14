@@ -10,6 +10,11 @@ namespace gpu::driver_pipeline_cache
     // About 18 KB per pipeline under vkd3d-proton (1950 recipes: 35 MB); the
     // recipe limit of 16384 would need about 300 MB.
     inline constexpr size_t kMaxBytes = size_t(256) << 20;
+    inline constexpr size_t kWindowsVulkanMaxBytes = size_t(384) << 20;
+    constexpr size_t WindowsLimit(bool vulkan, bool expanded) noexcept
+    {
+        return vulkan && expanded ? kWindowsVulkanMaxBytes : kMaxBytes;
+    }
     inline constexpr size_t kVulkanHeaderBytes = 32;
 
     struct VulkanIdentity
@@ -33,14 +38,14 @@ namespace gpu::driver_pipeline_cache
 
     // A cache is written only when it grew since the last load or write and
     // fits the cap; a larger one stays as it was on disk.
-    inline bool ShouldWrite(size_t size, size_t previous) noexcept
+    inline bool ShouldWrite(size_t size, size_t previous, size_t limit = kMaxBytes) noexcept
     {
-        return size > previous && size <= kMaxBytes;
+        return size > previous && size <= limit;
     }
 
     enum class ReadStatus { Missing, Loaded, TooLarge, IoError };
 
-    inline ReadStatus Read(const std::filesystem::path& path, std::vector<uint8_t>& data, std::string& error)
+    inline ReadStatus Read(const std::filesystem::path& path, std::vector<uint8_t>& data, std::string& error, size_t limit = kMaxBytes)
     {
         data.clear();
         try
@@ -58,7 +63,7 @@ namespace gpu::driver_pipeline_cache
                 error = ec.message();
                 return ReadStatus::IoError;
             }
-            if (size > kMaxBytes) return ReadStatus::TooLarge;
+            if (size > limit) return ReadStatus::TooLarge;
             data.resize(static_cast<size_t>(size));
             std::ifstream input(path, std::ios::binary);
             if (!input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
@@ -77,9 +82,9 @@ namespace gpu::driver_pipeline_cache
         }
     }
 
-    inline bool Write(const std::filesystem::path& path, std::span<const uint8_t> data, std::string& error)
+    inline bool Write(const std::filesystem::path& path, std::span<const uint8_t> data, std::string& error, size_t limit = kMaxBytes)
     {
-        if (data.size() > kMaxBytes)
+        if (data.size() > limit)
         {
             error = "driver pipeline cache exceeds the size cap";
             return false;

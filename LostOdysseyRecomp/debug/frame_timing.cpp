@@ -14,7 +14,7 @@
 
 namespace frame_timing
 {
-bool Enabled() { static const bool enabled = getenv("LO_FRAME_TIMING") != nullptr; return enabled || gpu::render_timing::Enabled(); }
+bool Enabled() { return false; }
 namespace
 {
 std::mutex mutex;
@@ -28,9 +28,8 @@ double cpPresentIdleMs = 0;
 void CpIdle(double milliseconds) { if (Enabled()) { cpIdleMs += milliseconds; cpPresentIdleMs += milliseconds; } }
 void EngineTick(double delta)
 {
-    static const bool inputTicks = [] { const char* value = getenv("LO_TEST_INPUT_TICKS"); return value && strcmp(value, "1") == 0; }();
-    if (inputTicks) inputTick.fetch_add(1, std::memory_order_relaxed);
-    if (!Enabled()) return;
+    (void)delta;
+    return;
     std::lock_guard lock(mutex);
     ++ticks;
     if (std::isfinite(delta)) deltaSum += delta;
@@ -48,6 +47,12 @@ void Present(uint32_t swap, uint32_t fps, double flushMs, double waitMs, double 
     if (!Enabled()) return;
     const double presentIdleMs = cpPresentIdleMs;
     cpPresentIdleMs = 0;
+    if (gpu::android_capture::Enabled()) {
+        const bool valid=pacing.presentAccepted && pacing.hasPrevious && std::isfinite(pacing.betweenMs) && pacing.betweenMs>=0 &&
+            std::isfinite(flushMs) && flushMs>=0 && std::isfinite(waitMs) && waitMs>=0 && std::isfinite(presentMs) && presentMs>=0;
+        if (valid) gpu::android_capture::Present(swap,fps,pacing.betweenMs+flushMs+waitMs+presentMs,flushMs,waitMs,presentMs);
+        return;
+    }
     if (gpu::render_timing::Enabled())
     {
         // These adjacent intervals cover previous completed-present end through

@@ -12,14 +12,7 @@ namespace gpu::draw_timing
     // A single opt-in frame, independent of RenderDoc injection. Intervals group
     // four draws and include intervening copies/barriers; they are not isolated
     // shader durations. Readback uses the renderer's existing slot fence.
-    inline uint64_t TargetFrame()
-    {
-        static const uint64_t frame = [] {
-            const char* value = std::getenv("LO_GPU_DRAW_TIMING_FRAME");
-            return value ? std::strtoull(value, nullptr, 10) : 0ull;
-        }();
-        return frame;
-    }
+    inline constexpr uint64_t TargetFrame() { return 0; }
 
     class Probe
     {

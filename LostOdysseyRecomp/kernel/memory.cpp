@@ -1,7 +1,9 @@
 #include <stdafx.h>
 #include "memory.h"
 #include "guest_address_space.h"
+#if !defined(LO_OFFLINE_BUILD)
 #include "updater/apply_arguments.h"
+#endif
 #include <os/logger.h>
 #include <set>
 #include <utility>
@@ -69,7 +71,7 @@ void Memory::InstallFunctionTracers()
 
 Memory::Memory()
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(LO_OFFLINE_BUILD)
     if (updater::RequestsApplyMode(GetCommandLineW()))
         return;
 #endif

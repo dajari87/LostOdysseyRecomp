@@ -30,14 +30,7 @@ namespace os::hang_watch
 {
 // LO_TRACE_STARTUP (any value but empty or 0) adds the verbose startup lines:
 // adapters, foreign modules, window state and swap chain timing.
-inline bool StartupTrace()
-{
-    static const bool enabled = [] {
-        const char *value = std::getenv("LO_TRACE_STARTUP");
-        return value && *value && std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
+inline constexpr bool StartupTrace() { return false; }
 
 #if defined(_WIN32) && defined(_M_X64)
 // Return addresses of a suspended thread, by the x64 unwind tables. No heap
@@ -98,6 +91,7 @@ inline std::string StackOf(HANDLE thread)
     DWORD64 frames[32]{};
     const unsigned count = CaptureFrames(thread, frames, 32);
     if (!count) return "unavailable";
+#if !defined(LO_OFFLINE_BUILD)
     const HANDLE process = GetCurrentProcess();
     static const bool symbols = [process] {
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
@@ -105,16 +99,19 @@ inline std::string StackOf(HANDLE thread)
     }();
     alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 256]{};
     auto *symbol = reinterpret_cast<SYMBOL_INFO *>(buffer);
+#endif
     std::string text;
     for (unsigned i = 0; i < count; ++i)
     {
         DWORD64 offset = 0;
         text += fmt::format("{}#{} {}+{:#x}", i ? " | " : "", i, ModuleOf(frames[i], offset), offset);
+#if !defined(LO_OFFLINE_BUILD)
         symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
         symbol->MaxNameLen = 255;
         DWORD64 displacement = 0;
         if (symbols && SymFromAddr(process, frames[i], &displacement, symbol))
             text += fmt::format(" {}+{:#x}", symbol->Name, displacement);
+#endif
     }
     return text;
 }

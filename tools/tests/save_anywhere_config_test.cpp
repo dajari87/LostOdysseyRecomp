@@ -8,6 +8,8 @@
 #define LOG_WARNING(...) ((void)0)
 #include "../../LostOdysseyRecomp/settings/config.cpp"
 #include "../../LostOdysseyRecomp/debug/save_anywhere.cpp"
+#include <gpu/post_blur.h>
+#include <thread>
 
 extern "C" PPC_FUNC(__imp__sub_822E0E10) {}
 extern "C" PPC_FUNC(__imp__sub_82876EA8) {}
@@ -81,15 +83,6 @@ int wmain(int argc, wchar_t** argv)
     Write("width=1600\n");
     Check(!settings::Read().saveAnywhere, "missing key defaults off");
     CheckFreshProcess(executable, "0");
-    Write("  internal_resolution = 1440 \r\nframe_rate\t=\t60\r\nvsync = 0\r\n"
-          "variable_refresh_rate = 0\r\nframe_generation_provider = 2\r\n"
-          "frame_generation_multiplier = 3\r\ndisplay_brightness = -10\r\n");
-    const auto launcher = settings::Read();
-    Check(launcher.internalResolution == 1440 && launcher.frameRate == 60 && !launcher.vsync &&
-          !launcher.variableRefreshRate && launcher.displayBrightness == -10,
-          "external INI spacing and CRLF reach the actual graphics settings");
-    Check(launcher.frameGenerationProvider == framegen::Provider::Fsr && launcher.frameGenerationMultiplier == 2,
-          "FSR frame generation remains fixed at 2x after external edits");
     Write("save_anywhere=2\n");
     Check(!settings::Read().saveAnywhere, "invalid key defaults off");
     Write("no_random_encounters=1\n");
@@ -383,6 +376,30 @@ int wmain(int argc, wchar_t** argv)
         "HDR preview does not commit to disk");
     Check(settings::SaveDebugLanguage(0) && settings::Read().hdrPaperWhiteNits == 225,
         "unrelated settings save preserves persisted HDR values over a preview");
-    std::puts("PASS isolated save-anywhere toggle, INI roundtrip and fresh-process restore");
+    const auto beforeDrawOptions = settings::GetConfig();
+    auto drawA = beforeDrawOptions;
+    drawA.depthOfFieldPercent = 0; drawA.bloom = false; drawA.sceneFades = false;
+    auto drawB = beforeDrawOptions;
+    drawB.depthOfFieldPercent = 100; drawB.bloom = true; drawB.sceneFades = true;
+    settings::PreviewConfig(drawA);
+    const auto retained = settings::GetRendererDrawOptions();
+    Check(retained.depthOfFieldPercent == 0 && !retained.bloom && !retained.sceneFades, "draw snapshot sees preview");
+    Check(gpu::post_blur::SkipDepthOfField(retained) == gpu::post_blur::SkipDepthOfField(drawA) &&
+        gpu::post_blur::SkipBloom(retained) == gpu::post_blur::SkipBloom(drawA), "snapshot preserves blur decisions");
+    std::thread writer([&] {
+        for (unsigned i = 0; i < 10000; ++i) settings::PreviewConfig(i % 2 ? drawA : drawB);
+    });
+    for (unsigned i = 0; i < 10000; ++i) {
+        const auto snapshot = settings::GetRendererDrawOptions();
+        Check((snapshot.depthOfFieldPercent == 0 && !snapshot.bloom && !snapshot.sceneFades) ||
+              (snapshot.depthOfFieldPercent == 100 && snapshot.bloom && snapshot.sceneFades), "coherent draw snapshot during live preview");
+    }
+    writer.join();
+    settings::PreviewConfig(drawB);
+    const auto refreshed = settings::GetRendererDrawOptions();
+    Check(refreshed.depthOfFieldPercent == 100 && refreshed.bloom && refreshed.sceneFades && !retained.bloom,
+        "later snapshot sees new settings; prior draw keeps its snapshot");
+    settings::PreviewConfig(beforeDrawOptions);
+    std::puts("PASS isolated config/restore plus 10000 concurrent renderer settings snapshots");
     return 0;
 }

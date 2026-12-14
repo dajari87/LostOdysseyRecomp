@@ -11,7 +11,7 @@ namespace gpu::render_batch
     // so unique 2D combinations can use most of that heap. Vulkan owns
     // independent descriptor pools. 500 is the historical per-draw split.
     inline constexpr uint32_t kD3D12DescriptorLimit = 1800;
-    inline constexpr uint32_t kVulkanDescriptorLimit = 2048;
+    inline constexpr uint32_t kVulkanDescriptorLimit = 4096;
     inline constexpr uint32_t kMinDescriptorLimit = 500;
 
     inline uint32_t DescriptorLimit(bool vulkan, std::string_view overrideValue = {})

@@ -9,14 +9,9 @@
 #include <type_traits>
 
 namespace gpu::vk_object_trace {
-inline bool Enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("LO_VK_OBJECT_TRACE");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-inline bool Permit() {
+inline constexpr bool Enabled() { return false; }
+inline constexpr bool Permit() { return false; }
+inline bool PermitUnused() {
     if (!Enabled()) return false;
     static std::atomic<uint32_t> events{0};
     constexpr uint32_t limit = 8192;

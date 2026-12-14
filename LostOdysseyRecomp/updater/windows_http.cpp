@@ -1,5 +1,6 @@
 #include "update.h"
 #include "http.h"
+#include "resource_limits.h"
 #include "progress.h"
 
 #ifdef _WIN32
@@ -144,6 +145,7 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
                   const DownloadProgress &progress, std::string &error, bool &cancelled)
 {
     cancelled = false;
+    if (expectedSize > limits::Download) { error = "download exceeds its size limit"; return false; }
     InternetHandle session, connection, request;
     if (!OpenRequest(url, session, connection, request, error)) return false;
     std::ofstream output(destination, std::ios::binary | std::ios::trunc);
@@ -157,12 +159,15 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
         if (!WinHttpReadData(request.value, buffer.data(), DWORD(buffer.size()), &read))
             return WindowsApiFailure("WinHttpReadData(update download)", GetLastError(), error);
         if (!read) break;
+        if (!limits::CanDownload(total, read, expectedSize))
+        { error = "download exceeded its expected size or byte limit"; return false; }
         output.write(buffer.data(), read);
         total += read;
     }
     progress(total, expectedSize);
     output.flush();
     if (!output) { error = "could not write update download"; return false; }
+    if (!limits::DownloadComplete(total, expectedSize)) { error = "download size differs from expected size"; return false; }
     return true;
 }
 

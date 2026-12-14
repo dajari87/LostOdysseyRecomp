@@ -311,6 +311,10 @@ namespace
 
     void WriteHostStack(const CONTEXT& context) noexcept
     {
+#if defined(LO_OFFLINE_BUILD)
+        (void)context;
+        CrashText{}.Text("[crash] host symbol lookup disabled in offline build\n").Write();
+#else
         CrashText text;
         text.Text("[crash] optional host symbols begin\n").Write();
         HANDLE process = GetCurrentProcess();
@@ -347,6 +351,7 @@ namespace
             text.Text("\n").Write();
         }
         text.Text("[crash] optional host symbols complete\n").Write();
+    #endif
     }
 
     LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info)

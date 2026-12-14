@@ -1,5 +1,9 @@
 // Production status-log format. Real DescribeDlssRuntime plus NoteDlssRuntime.
 // No NGX image, GPU submit, or game launch.
+// Capture info messages in this fixture only. The player compiles them out.
+#include <os/logger.h>
+#undef LOG_INFO
+#define LOG_INFO(...) LOG_IMPL(Info, __VA_ARGS__)
 #include "gpu/dlss_status_log.h"
 
 #include <cstdio>
@@ -385,6 +389,7 @@ void CheckWiring()
 
 int main()
 {
+    os::logger::g_infoTrace.store(true, std::memory_order_relaxed);
     const auto directory = std::filesystem::temp_directory_path() / "lore-dlss-status-log";
     std::filesystem::create_directories(directory);
     LogFile log(directory / "status.log");

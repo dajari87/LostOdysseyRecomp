@@ -9,5 +9,5 @@
 namespace lo_version
 {
 inline constexpr char Source[] = LO_SOURCE_VERSION;
-inline constexpr char WindowTitle[] = "Lost Odyssey Recompiled " LO_SOURCE_VERSION;
+inline constexpr char WindowTitle[] = "Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION;
 }

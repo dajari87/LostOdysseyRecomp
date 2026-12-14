@@ -12,6 +12,16 @@ namespace gpu::draw_attachment {
 constexpr bool DepthOnly(uint32_t colorWriteMask, bool hasDepth) {
     return (colorWriteMask & 0xFu) == 0 && hasDepth;
 }
+struct Selection {
+    bool depthOnlyRaster = false;
+    bool bindColor = true;
+};
+// One decision supplies both the pipeline's attachment formats and the draw's
+// framebuffer. An unrelated color extent must not constrain a depth-only draw.
+constexpr Selection Select(uint32_t colorWriteMask, bool hasDepth, bool matchingExtent, bool keepColor) {
+    const bool depthOnly = DepthOnly(colorWriteMask, hasDepth);
+    return {depthOnly, !depthOnly || (matchingExtent && keepColor)};
+}
 // A depth-only draw whose color target has the depth target's size may keep
 // that color attachment bound (zero write mask) instead of switching to a
 // depth-only framebuffer. Apple GPUs store and reload tiles at every encoder
@@ -20,11 +30,7 @@ constexpr bool DepthOnly(uint32_t colorWriteMask, bool hasDepth) {
 inline bool KeepColorForDepthOnly() {
     static const bool keep = [] {
         const char* value = std::getenv("LO_DEPTH_ONLY_KEEP_COLOR");
-#if defined(__APPLE__)
         return !value || std::strcmp(value, "0") != 0;
-#else
-        return value && std::strcmp(value, "1") == 0;
-#endif
     }();
     return keep;
 }

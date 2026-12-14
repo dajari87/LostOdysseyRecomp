@@ -164,8 +164,7 @@ namespace os::logger
         g_file = file;
         const auto runtimePath = g_filePath;
         lock.unlock();
-        try { shaderlog::OpenForRuntime(runtimePath); }
-        catch (const std::exception& e) { LOG_WARNING("could not initialize shader log: {}", e.what()); }
+        (void)runtimePath; // no shader-*.jsonl telemetry sink; crash/error sink stays active.
         return true;
     }
 

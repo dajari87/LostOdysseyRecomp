@@ -21,6 +21,8 @@ inline bool SkipEnabled()
     }();
     return enabled;
 }
-inline bool SkipDepthOfField(const settings::Config& config) { return SkipEnabled() && config.depthOfFieldPercent == 0; }
-inline bool SkipBloom(const settings::Config& config) { return SkipEnabled() && !config.bloom; }
+template<class Options>
+inline bool SkipDepthOfField(const Options& config) { return SkipEnabled() && config.depthOfFieldPercent == 0; }
+template<class Options>
+inline bool SkipBloom(const Options& config) { return SkipEnabled() && !config.bloom; }
 }

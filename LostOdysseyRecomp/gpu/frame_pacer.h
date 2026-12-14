@@ -12,21 +12,58 @@ public:
     using Clock = std::chrono::steady_clock;
     Clock::time_point Schedule(Clock::time_point now, uint32_t fps)
     {
-        if (!fps) { m_fps = 0; m_next = now; return now; }
-        const auto period = std::chrono::nanoseconds(1000000000ull / fps);
+        if (!fps) { m_fps = 0; m_remNs = 0; m_next = now; return now; }
+        const uint64_t baseNs = 1000000000ull / fps;
+        const uint64_t remStep = 1000000000ull % fps;
+        uint64_t stepNs = baseNs;
+        if (fps == m_fps && remStep)
+        {
+            // Keep sub-microsecond exact cadence over multi-hour runs without 1-ns per-frame wobble.
+            constexpr uint64_t kDriftQuantumNs = 1000ull;
+            m_remNs += remStep;
+            const uint64_t threshold = uint64_t(fps) * kDriftQuantumNs;
+            if (m_remNs >= threshold)
+            {
+                m_remNs -= threshold;
+                stepNs += kDriftQuantumNs;
+            }
+        }
+        else
+        {
+            m_remNs = 0;
+        }
+        const auto period = std::chrono::nanoseconds(stepNs);
         const auto candidate = m_next + period;
         if (fps != m_fps || candidate > now + period)
-            m_next = now + period;
+        {
+            m_next = now + std::chrono::nanoseconds(baseNs);
+            m_remNs = 0;
+        }
+        else if (candidate < now)
+        {
+            // Tiny wakeup/scheduler jitter (<= 150 us): release immediately without
+            // added delay, keeping the exact refresh grid so phase does not drift.
+            // Larger lateness resets to `now` so catch-up bursts never occur.
+            constexpr auto kMicroLateGrace = std::chrono::microseconds(150);
+            if (now - candidate <= kMicroLateGrace)
+            {
+                m_next = candidate;
+                m_fps = fps;
+                return now;
+            }
+            m_next = now;
+            m_remNs = 0;
+        }
         else
-            // The current frame is already late: release it immediately and
-            // start a fresh period here. Do not add another period of delay,
-            // or retain an overdue anchor that allows catch-up bursts.
-            m_next = candidate < now ? now : candidate;
+        {
+            m_next = candidate;
+        }
         m_fps = fps;
         return m_next;
     }
 private:
     uint32_t m_fps = 0;
+    uint64_t m_remNs = 0;
     Clock::time_point m_next{};
 };
 

@@ -1,5 +1,6 @@
 #if defined(__ANDROID__)
 #include "http.h"
+#include "resource_limits.h"
 
 #include <SDL3/SDL.h>
 #include <jni.h>
@@ -206,6 +207,7 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
                   const DownloadProgress &progress, std::string &error, bool &cancelled)
 {
     cancelled = false;
+    if (expectedSize > limits::Download) { error = "download exceeds its size limit"; return false; }
     if (!IsHttpsUrl(url)) { error = "update URL does not use HTTPS"; return false; }
     std::ofstream output(destination, std::ios::binary | std::ios::trunc);
     if (!output) { error = "could not create update download"; return false; }
@@ -219,6 +221,8 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
             if (count < 0) return false;
             if (count > 0)
             {
+                if (!limits::CanDownload(total, uint64_t(count), expectedSize))
+                { error = "download exceeded its expected size or byte limit"; return false; }
                 output.write(connection.Chunk(), count);
                 if (!output) { error = "could not write update download"; return false; }
                 total += uint64_t(count);
@@ -230,7 +234,10 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
                 error = "update cancelled by user";
                 return false;
             }
-            if (count == 0) return true;
+            if (count == 0) {
+                if (!limits::DownloadComplete(total, expectedSize)) { error = "download size differs from expected size"; return false; }
+                return true;
+            }
         }
     });
     if (!ok) return false;

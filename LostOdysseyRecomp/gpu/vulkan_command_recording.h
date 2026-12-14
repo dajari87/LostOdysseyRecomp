@@ -23,7 +23,7 @@ inline VkResult BeginCommands(plume::VulkanCommandList& list) {
 }
 inline VkResult EndCommands(plume::VulkanCommandList& list) {
     if (!list.vk || !list.recording || list.externalCommandsOpen) return VK_ERROR_UNKNOWN;
-    list.endActiveRenderPass();
+    list.endActiveRenderPass(plume::pass_profile::EndReason::CommandEnd);
     const auto result = vkEndCommandBuffer(list.vk);
     if (result == VK_SUCCESS) {
         ClearBindings(list);

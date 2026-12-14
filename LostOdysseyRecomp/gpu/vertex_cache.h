@@ -165,6 +165,7 @@ namespace gpu::geometry_prepare
         size_t peakBytes = 0;
         size_t evictionCursor = 0;
         uint64_t evictions = 0;
+        uint64_t version = 0;
 
     public:
         static constexpr size_t kCapacity = 4096;
@@ -182,12 +183,14 @@ namespace gpu::geometry_prepare
         size_t size() const { return entries.size(); }
         size_t bucket_count() const { return entries.bucket_count(); }
         uint64_t Evictions() const { return evictions; }
+        uint64_t Version() const noexcept { return version; }
         size_t AllocatedBytes() const { return allocatedBytes; }
         size_t PeakBytes() const { return peakBytes; }
 
         auto erase(Map::iterator it)
         {
             allocatedBytes -= it->second.AllocatedBytes();
+            ++version;
             return entries.erase(it);
         }
 
@@ -217,6 +220,7 @@ namespace gpu::geometry_prepare
             const auto [it, inserted] = entries.emplace(key, std::move(entry));
             if (inserted)
             {
+                ++version;
                 allocatedBytes += bytes;
                 peakBytes = std::max(peakBytes, allocatedBytes);
             }

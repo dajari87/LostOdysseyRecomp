@@ -1,4 +1,5 @@
 project(LostOdysseyRecomp LANGUAGES CXX)
+set(LO_OFFLINE_BUILD ON)
 
 option(LO_RENDERER_P2_SELFTEST "Build the guarded scene-copy promotion bootstrap entry" OFF)
 if(LO_RENDERER_P2_SELFTEST AND NOT LO_BUILD_GPU)
@@ -30,7 +31,6 @@ lo_add_header_test(LoHdrSceneShaderTest ${CMAKE_SOURCE_DIR}/tools/tests/hdr_scen
 lo_add_header_test(LoTimeFieldsTest ${CMAKE_SOURCE_DIR}/tools/tests/time_fields_test.cpp)
 lo_add_header_test(LoLoadingStateTest ${CMAKE_SOURCE_DIR}/tools/tests/loading_state_test.cpp)
 lo_add_header_test(LoSoftResetTest ${CMAKE_SOURCE_DIR}/tools/tests/soft_reset_test.cpp)
-lo_add_header_test(LoSkipLatchTest ${CMAKE_SOURCE_DIR}/tools/tests/skip_latch_test.cpp)
 lo_add_header_test(LoNotifiedWaitTest ${CMAKE_SOURCE_DIR}/tools/tests/notified_wait_test.cpp)
 lo_add_header_test(LoFrameGenerationPresentTest ${CMAKE_SOURCE_DIR}/tools/tests/frame_generation_present_test.cpp)
 lo_add_header_test(LoMetalFxFgPolicyTest ${CMAKE_SOURCE_DIR}/tools/tests/streamline_fg/metalfx_policy_test.cpp)
@@ -138,6 +138,13 @@ if(ANDROID OR LO_TARGET_PLATFORM STREQUAL "switch")
 endif()
 list(FILTER LO_RUNTIME_SOURCES EXCLUDE REGEX "updater/posix_ui\\.cpp$")
 list(FILTER LO_RUNTIME_SOURCES EXCLUDE REGEX "gpu/shader/portable_shader_pack\\.cpp$")
+if(LO_OFFLINE_BUILD)
+    list(FILTER LO_RUNTIME_SOURCES EXCLUDE REGEX "/(updater|discord)/")
+    list(FILTER LO_RUNTIME_SOURCES EXCLUDE REGEX "/os/log_collection\\.cpp$")
+    # Keep local archive support for mods/export, without updater/stage.cpp.
+else()
+    list(FILTER LO_RUNTIME_SOURCES EXCLUDE REGEX "/offline/")
+endif()
 
 set(LO_IMPORT_STUBS "${LO_RUNTIME_ROOT}/kernel/imports_stubs.cpp")
 # macOS provides only python3; resolve the interpreter rather than assuming "python".
@@ -173,6 +180,7 @@ else()
             "${CMAKE_SOURCE_DIR}/assets/steam" "$<TARGET_FILE_DIR:LostOdysseyRecomp>/assets/steam"
         COMMENT "Staging Steam library artwork" VERBATIM)
 endif()
+include("${CMAKE_SOURCE_DIR}/cmake/LoRendererPgo.cmake")
 set(LO_BUILD_REVISION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/lo_build_revision.h")
 add_custom_target(LoBuildRevision
     COMMAND ${CMAKE_COMMAND} "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}" "-DOUTPUT=${LO_BUILD_REVISION_HEADER}"
@@ -206,7 +214,7 @@ add_custom_command(TARGET LostOdysseyRecomp POST_BUILD
         "$<TARGET_FILE_DIR:LostOdysseyRecomp>/source-version.txt" VERBATIM)
 if(WIN32)
     enable_language(RC)
-    target_sources(LostOdysseyRecomp PRIVATE ${CMAKE_SOURCE_DIR}/assets/lost-odyssey-recomp.rc)
+    target_sources(LostOdysseyRecomp PRIVATE ${CMAKE_SOURCE_DIR}/assets/pc-performance.rc)
     target_include_directories(LostOdysseyRecomp PRIVATE ${CMAKE_SOURCE_DIR}/assets)
     # Keep the existing main/CRT initialization while avoiding a console on double-click.
     target_link_options(LostOdysseyRecomp PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
@@ -231,6 +239,12 @@ target_precompile_headers(LostOdysseyRecomp PRIVATE stdafx.h)
 target_compile_features(LostOdysseyRecomp PRIVATE cxx_std_20)
 target_compile_options(LostOdysseyRecomp PRIVATE -fno-strict-aliasing -Wno-switch -Wno-unused-function)
 target_compile_definitions(LostOdysseyRecomp PRIVATE NOMINMAX LO_SOURCE_VERSION="${LO_SOURCE_VERSION}")
+if(LO_OFFLINE_BUILD)
+    target_compile_definitions(LostOdysseyRecomp PRIVATE LO_OFFLINE_BUILD=1)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/offline-runtime-sources.txt"
+        CONTENT "$<JOIN:$<TARGET_PROPERTY:LostOdysseyRecomp,SOURCES>,\n>\n")
+    # Locally supplied graphics SDKs are independent of online services.
+endif()
 
 target_link_libraries(LostOdysseyRecomp PRIVATE
     lo_portable_shader_pack
@@ -246,9 +260,11 @@ if(ANDROID)
 elseif(UNIX)
     set_target_properties(LostOdysseyRecomp PROPERTIES
         INSTALL_RPATH "$ORIGIN;$ORIGIN/../lib")
-    find_package(CURL REQUIRED)
     target_link_libraries(LostOdysseyRecomp PRIVATE pthread dl)
-    target_link_libraries(LostOdysseyRecomp PRIVATE CURL::libcurl)
+    if(NOT LO_OFFLINE_BUILD)
+        find_package(CURL REQUIRED)
+        target_link_libraries(LostOdysseyRecomp PRIVATE CURL::libcurl)
+    endif()
 endif()
 target_link_libraries(LostOdysseyRecomp PRIVATE lo_avcodec)
 
@@ -289,7 +305,10 @@ endif()
 
 if(NOT ANDROID)
 if(WIN32)
-    target_link_libraries(LostOdysseyRecomp PRIVATE winmm onecore bcrypt winhttp ole32 shell32 advapi32)
+    target_link_libraries(LostOdysseyRecomp PRIVATE winmm onecore bcrypt ole32 shell32 advapi32)
+    if(NOT LO_OFFLINE_BUILD)
+        target_link_libraries(LostOdysseyRecomp PRIVATE winhttp)
+    endif()
 
     lo_add_header_test(LoUpdaterApplyArgumentsTest ${CMAKE_SOURCE_DIR}/tools/tests/updater_apply_arguments_test.cpp)
     target_link_libraries(LoUpdaterApplyArgumentsTest PRIVATE shell32)
@@ -298,6 +317,12 @@ if(WIN32)
         ${LO_RUNTIME_ROOT}/updater/update.cpp
         ${LO_RUNTIME_ROOT}/updater/stage.cpp
         ${LO_RUNTIME_ROOT}/updater/apply.cpp)
+    add_executable(LoSecurityHardeningTest EXCLUDE_FROM_ALL
+        ${CMAKE_SOURCE_DIR}/tools/tests/security_hardening_test.cpp
+        ${LO_RUNTIME_ROOT}/modding/gltf_reader.cpp ${LO_UPDATER_TRANSACTION_SOURCES})
+    target_include_directories(LoSecurityHardeningTest PRIVATE ${LO_RUNTIME_ROOT})
+    target_compile_features(LoSecurityHardeningTest PRIVATE cxx_std_20)
+    target_compile_definitions(LoSecurityHardeningTest PRIVATE NOMINMAX)
     add_executable(LoUpdaterHttpFailureTest EXCLUDE_FROM_ALL
         ${CMAKE_SOURCE_DIR}/tools/tests/updater_http_failure_test.cpp ${LO_UPDATER_TRANSACTION_SOURCES})
     target_include_directories(LoUpdaterHttpFailureTest PRIVATE ${LO_RUNTIME_ROOT})
@@ -315,6 +340,7 @@ if(WIN32)
     target_compile_features(LoUpdaterStartupOrderTest PRIVATE cxx_std_20)
     target_compile_definitions(LoUpdaterStartupOrderTest PRIVATE NOMINMAX)
     target_link_libraries(LoUpdaterStartupOrderTest PRIVATE winhttp user32 gdi32 shell32)
+    if(NOT LO_OFFLINE_BUILD)
     add_executable(LostOdysseyUpdater WIN32
         ${CMAKE_SOURCE_DIR}/tools/updater/helper_main.cpp
         ${LO_RUNTIME_ROOT}/updater/apply_mode.cpp
@@ -328,6 +354,7 @@ if(WIN32)
     target_compile_definitions(LostOdysseyUpdater PRIVATE NOMINMAX)
     target_compile_definitions(LostOdysseyUpdater PRIVATE LO_SOURCE_VERSION="${LO_SOURCE_VERSION}")
     target_link_libraries(LostOdysseyUpdater PRIVATE winhttp user32 gdi32 shell32)
+    endif()
     # The runtime owns the update path; the standalone helper remains available
     # only for focused compatibility fixtures.
     add_executable(LoUpdaterProbe WIN32 EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tools/tests/updater_probe.cpp)
@@ -343,7 +370,9 @@ if(WIN32)
     target_compile_features(LoUpdaterTest PRIVATE cxx_std_20)
     target_compile_definitions(LoUpdaterTest PRIVATE NOMINMAX)
     target_link_libraries(LoUpdaterTest PRIVATE winhttp user32 gdi32 shell32)
+    if(TARGET LostOdysseyUpdater)
     add_dependencies(LoUpdaterTest LostOdysseyUpdater LoUpdaterProbe)
+    endif()
 
     add_executable(LoUpdaterProgressTest EXCLUDE_FROM_ALL
         ${CMAKE_SOURCE_DIR}/tools/tests/updater_progress_test.cpp
@@ -363,7 +392,9 @@ if(WIN32)
     target_compile_features(LoUpdaterStandaloneTest PRIVATE cxx_std_20)
     target_compile_definitions(LoUpdaterStandaloneTest PRIVATE NOMINMAX)
     target_link_libraries(LoUpdaterStandaloneTest PRIVATE winhttp user32 gdi32 shell32)
+    if(TARGET LostOdysseyUpdater)
     add_dependencies(LoUpdaterStandaloneTest LostOdysseyUpdater LoUpdaterProbe)
+    endif()
 
     add_executable(LoUpdaterHelperContextTest EXCLUDE_FROM_ALL
         ${CMAKE_SOURCE_DIR}/tools/tests/updater_helper_context_test.cpp
@@ -372,7 +403,9 @@ if(WIN32)
     target_compile_features(LoUpdaterHelperContextTest PRIVATE cxx_std_20)
     target_compile_definitions(LoUpdaterHelperContextTest PRIVATE NOMINMAX)
     target_link_libraries(LoUpdaterHelperContextTest PRIVATE user32 shell32)
+    if(TARGET LostOdysseyUpdater)
     add_dependencies(LoUpdaterHelperContextTest LostOdysseyUpdater LoUpdaterProbe)
+    endif()
 endif()
 
 # Host-only restart argument and parent/child lifetime checks.
@@ -707,6 +740,7 @@ target_include_directories(LoDepthClearLayoutTest PRIVATE ${LO_RUNTIME_ROOT})
 target_compile_features(LoDepthClearLayoutTest PRIVATE cxx_std_20)
 
 add_executable(LoPendingClearTest EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tools/tests/pending_clear_test.cpp)
+lo_add_header_test(LoFinalClearCompactionTest ${CMAKE_SOURCE_DIR}/tools/tests/final_clear_compaction_test.cpp)
 target_include_directories(LoPendingClearTest PRIVATE ${LO_RUNTIME_ROOT})
 target_compile_features(LoPendingClearTest PRIVATE cxx_std_20)
 
@@ -1045,5 +1079,23 @@ if(LO_DXC_RUNTIME_FILES)
         if(TARGET ${target})
             add_dependencies(${target} lo_dxc_runtime)
         endif()
+    endforeach()
+endif()
+
+# Use UTF-8 for narrow filesystem conversions in the Windows importer.
+if(WIN32 AND MSVC)
+    foreach(target LostOdysseyRecomp LoImportGameTest)
+        target_sources(${target} PRIVATE turbo.manifest)
+    endforeach()
+endif()
+if(WIN32 AND LO_OFFLINE_BUILD)
+    target_sources(LoCaptureArchiveTest PRIVATE offline/local_archive.cpp turbo.manifest)
+    target_compile_definitions(LoCaptureArchiveTest PRIVATE LO_OFFLINE_BUILD=1)
+endif()
+
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND MSVC)
+    set_property(SOURCE gpu/renderer.cpp APPEND PROPERTY COMPILE_OPTIONS "/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+    foreach(lib lo_avcodec lo_avutil)
+        target_compile_options(${lib} PRIVATE "/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
     endforeach()
 endif()

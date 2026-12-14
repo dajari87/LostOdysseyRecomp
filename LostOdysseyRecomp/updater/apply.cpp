@@ -51,6 +51,7 @@ bool ApplyWithRollback(const ApplyPlan &plan, const ApplyOptions &options, std::
 {
     if (!ValidateApplyPlan(plan, error)) return false;
     const auto rollbackRoot = plan.stageRoot.parent_path() / "rollback";
+    if (!IsSafeUpdateDestination(plan.stageRoot.parent_path(), "rollback", error)) return false;
     std::error_code filesystemError;
     std::filesystem::remove_all(rollbackRoot, filesystemError);
     if (filesystemError) { error = "could not clear operation rollback directory"; return false; }
@@ -61,6 +62,9 @@ bool ApplyWithRollback(const ApplyPlan &plan, const ApplyOptions &options, std::
     bool failed = false;
     for (const auto &file : plan.files)
     {
+        if (!IsSafeUpdateDestination(plan.installRoot, file.path, error) ||
+            !IsSafeUpdateDestination(plan.stageRoot, file.path, error) ||
+            !IsSafeUpdateDestination(rollbackRoot, file.path, error)) { failed = true; break; }
         AppliedFile state{plan.installRoot / file.path, rollbackRoot / file.path};
         const auto staged = plan.stageRoot / file.path;
         std::filesystem::create_directories(state.target.parent_path(), filesystemError);
@@ -123,6 +127,8 @@ bool RollbackInstalledFiles(const ApplyPlan &plan, std::string &error)
     {
         std::string pathError;
         if (!IsSafePayloadPath(it->path, pathError)) { error = pathError; return false; }
+        if (!IsSafeUpdateDestination(plan.installRoot, it->path, error) ||
+            !IsSafeUpdateDestination(rollbackRoot, it->path, error)) return false;
         const auto target = plan.installRoot / it->path;
         const auto backup = rollbackRoot / it->path;
         if (!RemoveFile(target)) { error = "could not remove updated file during rollback"; restored = false; }

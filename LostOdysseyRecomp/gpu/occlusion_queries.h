@@ -86,13 +86,9 @@ namespace gpu::occlusion
     // choice frame by frame.
     enum class Policy { Adaptive, Fast, Strict, History };
 
-    // History on Android, where Adaptive's switch to Strict stalls tiled GPUs
-    // for tens of milliseconds per frame; Adaptive elsewhere.
-#ifdef __ANDROID__
+    // Use UE3's deferred occlusion results from the previous frame to avoid
+    // waiting for GPU queries in the middle of the current frame.
     inline constexpr Policy kDefaultPolicy = Policy::History;
-#else
-    inline constexpr Policy kDefaultPolicy = Policy::Adaptive;
-#endif
 
     // LO_ZPD_MODE: unset or "host" selects kDefaultPolicy; "adaptive", "fast",
     // "strict" and "history" pin one policy. The command processor's fake

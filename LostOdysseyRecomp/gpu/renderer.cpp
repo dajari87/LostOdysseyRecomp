@@ -1,4 +1,7 @@
 #include <source_location>
+#if defined(LO_RENDERER_PGO_GENERATE)
+extern "C" int __llvm_profile_write_file(void);
+#endif
 #include "taa_binding_evidence.h"
 #include "scene_aa_provenance.h"
 #include "scene_copy_promotion_policy.h"
@@ -34,12 +37,17 @@
 #include "depth_clear_layout.h"
 #include "edram_transfer.h"
 #include "pending_clear.h"
+#include "attachment_hot_cache.h"
 #include "draw_attachment_policy.h"
 #include "vulkan_object_trace.h"
+#include "vulkan_pass_profile_log.h"
+#include "vulkan_command_counters.h"
 #include "occlusion_queries.h"
 #include "polygon_offset.h"
 #include "pipeline_cache.h"
+#include "pipeline_recent_lookup.h"
 #include "driver_pipeline_cache.h"
+#include "texture_replacement_budget.h"
 #include "pipeline_prepare_progress.h"
 #include "texture_layout.h"
 #include "d3d12_dred.h"
@@ -456,14 +464,8 @@ namespace gpu::renderer
 
         struct HostTexture
         {
-            uint64_t allocationSerial = 0; // Render-target identity, never a recycled host pointer.
-            // Opt-in conservative per-allocation write generation. Writable
-            // binding invalidates the SR lineage, even for a same-layout write.
-            uint64_t fgWriteGeneration = 0;
-            std::weak_ptr<frame_generation::ProducerSnapshot> fgSnapshot;
-            uint32_t bindingWidth = 0, bindingHeight = 0; // Actual uploaded allocation extent, when block-padded.
-            scene_aa::Provenance aaProvenance;
-            uint32_t aaValidWidth=0,aaValidHeight=0; // Proven scene domain; allocation may contain padding.
+            // Per-draw attachment/sampling state first; optional lineage and
+            // controller-atlas metadata must not precede these frequently read fields.
             std::unique_ptr<RenderTexture> texture;
             RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
             RenderFormat format = RenderFormat::UNKNOWN;
@@ -474,6 +476,14 @@ namespace gpu::renderer
             uint32_t ScaleX(uint32_t value) const { return resolution::ScaleX(value, resolutionSize.width); }
             uint32_t ScaleY(uint32_t value) const { return resolution::Scale(value, resolutionSize.height); }
             uint32_t depthMsaa = 0;
+            uint64_t allocationSerial = 0; // Render-target identity, never a recycled host pointer.
+            // Opt-in conservative per-allocation write generation. Writable
+            // binding invalidates the SR lineage, even for a same-layout write.
+            uint64_t fgWriteGeneration = 0;
+            std::weak_ptr<frame_generation::ProducerSnapshot> fgSnapshot;
+            uint32_t bindingWidth = 0, bindingHeight = 0; // Actual uploaded allocation extent, when block-padded.
+            scene_aa::Provenance aaProvenance;
+            uint32_t aaValidWidth=0,aaValidHeight=0; // Proven scene domain; allocation may contain padding.
             // Guest-memory footprint with sampled and full hashes of it, so a
             // texture the title streams in after we first uploaded it is re-read.
             uint32_t guestAddress = 0, guestBytes = 0;
@@ -483,7 +493,11 @@ namespace gpu::renderer
             uint64_t cacheBytes = 0;             // uploaded bytes, for the texture budget
             uint64_t nextFullScanFrame = 0;
             uint32_t writeGeneration = 0;        // guest_writes generation at the last look
-            uint64_t replacementPending = 0; // fingerprint of a mod replacement still being read
+            uint32_t writePublished = 0;         // guest_writes::Published() at the last look
+            bool everAttachment = false;         // true once used in FramebufferFor
+            uint64_t replacementPending = 0; // fingerprint waiting for reading or upload
+            uint64_t replacementDeferredSince = UINT64_MAX, replacementDeferredFrame = UINT64_MAX;
+            uint32_t replacementGuestLevels = 0;
             // A texture mods can replace (eligible by shape and format, whether or not
             // a mod has it now), made in this textureModsEpoch: re-created at its next
             // lookup after the mod list changes in game.
@@ -586,7 +600,7 @@ namespace gpu::renderer
             uint32_t drawConstantOffsets[3]{};
             std::unique_ptr<RenderDescriptorSet> staticSamplerSet;
             RenderCommandQueue* queue = nullptr;
-            static constexpr uint32_t kGpuSlots = 2;
+            static constexpr uint32_t kGpuSlots = 3;
             static_assert(kGpuSlots == gpu::render_arena::kGpuSlots, "slot count must match arena policy");
             using TextureSetCache = texture_descriptors::BatchCache<RenderTexture, RenderDescriptorSet, kTextureSlots>;
 #if defined(LO_GPU_PLUME)
@@ -687,6 +701,7 @@ namespace gpu::renderer
                 uint64_t srSubmissionSerial = 0;
                 bool srPrefixClosed = false, srIsolatedAccepted = false, srContinuationOpen = false;
                 bool submitted = false;
+                std::vector<std::unique_ptr<RenderPipeline>> retiredPipelines;
                 std::vector<std::shared_ptr<dlss::EvaluateCapture>> evaluateCaptures;
 #if defined(LO_GPU_PLUME)
                 // Every submitted producer batch owns its raw alpha target and
@@ -725,8 +740,10 @@ namespace gpu::renderer
                 timingQueries = g.timingQueries.get();
                 uploadRing = g.uploadRing.get();
                 uploadMapped = g.uploadMapped;
+                uploadDeviceAddress = (vulkan && uploadRing) ? uploadRing->getDeviceAddress() : 0;
             }
             // Non-owning aliases to gpuSlots[gpuSlot], rebound in BindGpuSlot.
+            uint64_t uploadDeviceAddress = 0;
             RenderCommandList* commandList = nullptr;
             RenderCommandFence* fence = nullptr;
             RenderQueryPool* timingQueries = nullptr;
@@ -846,15 +863,20 @@ namespace gpu::renderer
                 record_timing::Origin origin = record_timing::Origin::Unknown; bool drawn = false;
                 bool specSeeded = false; // recipe words queued
                 std::vector<SpecVariant> variants;
+                bool fastLinked = false;
+                bool ltoQueued = false;
             };
             std::unordered_map<PipelineKey, PipelineSlot, PipelineKeyHash> pipelines;
             // GetPipeline's last hit. Slots are never erased or replaced, and
             // unordered_map nodes keep their address across rehashes.
             PipelineKey lastPipelineKey{};
             PipelineSlot* lastPipelineSlot = nullptr;
+            const PipelineKey* lastPipelineIdentity = nullptr;
             // Recent hits by raw draw key, indexed by a hash of a few fields: a
             // repeat skips normalization, the key hash and the map lookup.
-            struct PipelineLookup { PipelineKey raw{}, key{}; PipelineSlot* slot = nullptr; };
+            // Only the raw lookup key is copied. The normalized identity belongs to
+            // an immutable map node; references survive rehash and nodes are never erased.
+            using PipelineLookup = gpu::pipeline_cache::RecentLookup<PipelineKey, PipelineSlot>;
             std::array<PipelineLookup, 256> pipelineLookups{};
             static size_t PipelineLookupIndex(const PipelineKey& k)
             {
@@ -938,6 +960,7 @@ namespace gpu::renderer
                 // Shader job: the module of one pack record. raw stays valid after the
                 // module moves into the shader map.
                 bool shader = false, pixel = false;
+                bool ltoUpgrade = false;
                 uint64_t hash = 0;
                 std::shared_ptr<xenos::portable_pack::Reader> pack;
                 xenos::TranslatedShader info;
@@ -1028,6 +1051,8 @@ namespace gpu::renderer
             // first: it may wait for shader jobs the workers run.
             struct LibraryPrecompile {
                 std::atomic<bool> stop{false};
+                std::atomic<bool> finished{false};
+                std::atomic<uint32_t> completed{0};
                 std::thread thread;
                 ~LibraryPrecompile() { stop = true; if (thread.joinable()) thread.join(); }
             } libraryPrecompile;
@@ -1036,11 +1061,11 @@ namespace gpu::renderer
             // Changes on every insert into or erase from `textures`; an iterator
             // remembered at an unchanged version is still valid.
             uint64_t texturesVersion = 1;
-            // Uploaded bytes of everything in `textures`, and the limits on them.
+            // Uploaded bytes of everything in `textures`, and the limits on them (#759).
             uint64_t textureCacheBytes = 0;
             texture_budget::Limits textureBudget; // set at each mod generation (UpdateTextureBudget)
             uint64_t textureBudgetVideoMemory = 0;
-            const char* textureBudgetLimitMib = nullptr;
+            std::string textureBudgetLimitMib;
             uint64_t nextTextureBudgetFrame = 0;
             uint64_t textureBudgetLoggedBytes = 0, textureBudgetLoggedReleased = 0;
             uint64_t textureBudgetReleased = 0, textureBudgetReleasedBytes = 0;
@@ -1770,6 +1795,17 @@ namespace gpu::renderer
                 uint64_t arrivedBytes = 0;
                 double arrivedMs = 0, longestWaitMs = 0;
             } replacementCost;
+            gpu::texture_replacement_budget::Budget replacementBudget;
+            uint32_t replacementDeferrals = 0;
+            uint64_t replacementDeferredBytes = 0;
+            bool UseReplacementBudget() const
+            {
+                static const bool enabled = [] {
+                    const char* value = getenv("LO_PC_HD_UPLOAD_BUDGET");
+                    return !value || std::string_view(value) != "0";
+                }();
+                return enabled && nativeVulkan && !textureReplacementSync;
+            }
             // LOTEX2 files are read on a worker thread: on a hard disk the first
             // frame of a map read ~270 MB on the render thread, over a second.
             // A texture keeps its original until the payload arrives and its next
@@ -1895,8 +1931,8 @@ namespace gpu::renderer
             } vertexTiming;
 
             // Both diagnostic consumers need CPU segments; ordinary play does not.
-            const bool gpuStatsEnabled = getenv("LO_GPU_STATS") != nullptr;
-            const bool cpuTimingEnabled = gpuStatsEnabled || render_timing::Enabled();
+            static constexpr bool gpuStatsEnabled = false;
+            static constexpr bool cpuTimingEnabled = false;
             uint32_t descriptorBatchLimit = 500;
             uint32_t descriptorSplits = 0, textureSetSplits = 0, samplerVersionSplits = 0;
             uint32_t uploadSplits = 0, arenaSplits = 0;
@@ -1929,6 +1965,11 @@ namespace gpu::renderer
             // Last GetFramebuffer hit; cleared wherever framebuffers loses entries.
             std::pair<const RenderTexture*, const RenderTexture*> lastFramebufferKey{};
             RenderFramebuffer* lastFramebuffer = nullptr;
+            AttachmentHotCache<RenderTexture, RenderFramebuffer> attachmentHotCache;
+            uint64_t attachmentLastHits = 0, attachmentHotHits = 0, attachmentMapLookups = 0;
+            uint64_t attachmentBinds = 0, attachmentClearOps = 0, attachmentRectsCopied = 0;
+            uint64_t attachmentRectsInput = 0;
+
 
             std::string shaderCacheDir;
             uint32_t drawsThisFrame = 0;
@@ -2518,7 +2559,7 @@ namespace gpu::renderer
             uint64_t constantSnapshotVersion[2]{};
             uint64_t constantMmioEpoch[2]{}; // sync period of the last zero-register MMIO check
             uint32_t drawConstants[2][256 * 4]{};
-            uint64_t drawConstantOverrides[2]{UINT64_MAX, UINT64_MAX};
+            bool drawConstantsModified[2]{true, true};
 
             // version: content version when data is the unmodified snapshot,
             // else 0. A matching version skips the compare.
@@ -2537,7 +2578,8 @@ namespace gpu::renderer
                     else if (bank == 1) before.psGeneration = generation;
                     return lastOffset;
                 }
-                const uint64_t offset = Upload(data, size);
+                const uint32_t align = (r8DrawOpt && nativeVulkan && !uboConstants) ? 16u : 256u;
+                const uint64_t offset = Upload(data, size, align);
                 auto& after = uploadedConstants[gpuSlot];
                 if (offset != UINT64_MAX)
                 {
@@ -2690,6 +2732,7 @@ namespace gpu::renderer
                 renderFormat = vulkan ? RenderShaderFormat::SPIRV : RenderShaderFormat::DXIL;
                 if (!device || !queue)
                     return InitFailure("device_or_queue");
+                // quiet Vulkan initialization (warnings/errors/crashes remain active).
                 cacheIdentity = xenos::cache::MakeIdentity(vulkan ? backend::Backend::Vulkan : backend::Backend::D3D12, xenos::DxcIdentity());
                 // Metal translates the same SPIR-V as Vulkan, so both read one pack.
                 uboConstants = xenos::cache::UsesUboConstants(cacheIdentity);
@@ -2784,7 +2827,8 @@ namespace gpu::renderer
                 if (!readback) return InitFailure("readback.create", kReadbackSize);
                 resolveReadback = getenv("LO_RESOLVE_READBACK") != nullptr;
                 textureBudgetVideoMemory = device->getDescription().dedicatedVideoMemory;
-                textureBudgetLimitMib = getenv("LO_TEXTURE_CACHE_LIMIT_MIB");
+                if (const char* limit = getenv("LO_TEXTURE_CACHE_LIMIT_MIB"); limit && *limit)
+                    textureBudgetLimitMib = limit;
                 if (const char* sync = getenv("LO_MODS_TEXTURE_SYNC"); sync && *sync && strcmp(sync, "0") != 0)
                     textureReplacementSync = true;
                 if (const char* path = getenv("LO_TEXTURE_FINGERPRINT_LOG"); path && *path && !textureFingerprintLog) {
@@ -3058,26 +3102,16 @@ namespace gpu::renderer
                     return;
                 const uint32_t w = dst.ScaleX(std::min(src.guestWidth, dst.guestWidth));
                 const uint32_t h = dst.ScaleY(std::min(src.guestHeight, dst.guestHeight));
-                // A source that still owes one colour clear over every sampled
-                // texel makes the transfer constant: owe that value as a clear of
-                // the destination region instead of drawing. Keep the source clear.
+                // A source that still owes one whole colour clear holds one value
+                // everywhere, so the transfer would write one value too: owe that as
+                // a clear of the destination region instead of drawing. The source
+                // keeps its own clear.
                 if (src.pendingClear.Size() == 1 && src.format == RenderFormat::R16G16B16A16_FLOAT &&
                     dst.format == RenderFormat::R16G16B16A16_FLOAT)
                 {
                     const pending_clear::Op& owed = src.pendingClear.Ops()[0];
-                    // With matching scales the shader loads int2(pos.xy), so its
-                    // source footprint is exactly [0,w) x [0,h). A partial clear
-                    // must contain that footprint in ONE rectangle; do not infer
-                    // coverage from a bounding box, or across different scales.
-                    const bool cleared = owed.Whole() ||
-                        (src.resolutionSize == dst.resolutionSize && w && h &&
-                         w <= src.width && h <= src.height && w <= INT32_MAX && h <= INT32_MAX &&
-                         owed.rects.size() <= 32 &&
-                         std::any_of(owed.rects.begin(), owed.rects.end(), [&](const pending_clear::Rect& r) {
-                             return r.left <= 0 && r.top <= 0 && r.right >= int32_t(w) && r.bottom >= int32_t(h);
-                         }));
                     float value[4];
-                    if (owed.aspects == pending_clear::Color && cleared &&
+                    if (owed.aspects == pending_clear::Color && owed.Whole() &&
                         edram_transfer::ConstantTransfer(owed.color, srcClass, dstClass, value))
                     {
                         std::vector<pending_clear::Rect> rects;
@@ -3102,14 +3136,13 @@ namespace gpu::renderer
                 if (offset == UINT64_MAX)
                     return;
                 if (!Begin()) return;
-                Transition(src, RenderTextureLayout::SHADER_READ, RenderBarrierStage::GRAPHICS);
-                Transition(dst, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
+                TransitionBatch(src, RenderTextureLayout::SHADER_READ, dst, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
                 RenderDescriptorSet* set1 = AcquireSet(1);
                 set1->setTexture(0, src.texture.get(), RenderTextureLayout::SHADER_READ);
                 // A transfer over the whole target (copy blend, all channels)
                 // replaces every pixel, so clears it still owes are dead.
                 if (w == dst.width && h == dst.height) dst.pendingClear.Drop();
-                BindTargets(&dst, nullptr);
+                BindTargets(&dst, nullptr, plume::pass_profile::FramebufferSite::Transfer);
                 RenderViewport viewport(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
                 commandList->setViewports(&viewport, 1);
                 RenderRect scissor{ 0, 0, int32_t(w), int32_t(h) };
@@ -3121,8 +3154,8 @@ namespace gpu::renderer
                 SetConstantBuffer(offset, 2);
                 commandList->setGraphicsDescriptorSet(staticSet0.get(), 0);
                 commandList->setGraphicsDescriptorSet(set1, 1);
-                commandList->setGraphicsDescriptorSet(AcquireSet(2), 2);
-                commandList->setGraphicsDescriptorSet(AcquireSet(3), 3);
+                commandList->setGraphicsDescriptorSet(r8DrawOpt ? staticDummySets[1].get() : AcquireSet(2), 2);
+                commandList->setGraphicsDescriptorSet(r8DrawOpt ? staticDummySets[2].get() : AcquireSet(3), 3);
                 if(vulkan) commandList->setGraphicsDescriptorSet(staticSamplerSet.get(),4);
                 commandList->drawInstanced(3, 1, 0, 0);
 #if defined(LO_GPU_PLUME)
@@ -3353,7 +3386,7 @@ namespace gpu::renderer
                 auto* pipeline = GetSceneCopyPromotionPipeline(destination.format, rgb);
                 if (!pipeline || !set) return false;
                 Transition(destination, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
-                BindTargets(&destination, nullptr);
+                BindTargets(&destination, nullptr, plume::pass_profile::FramebufferSite::Transfer);
                 RenderViewport viewport(0.0f, 0.0f, float(destination.width), float(destination.height));
                 const RenderRect full{0, 0, int32_t(destination.width), int32_t(destination.height)};
                 commandList->setViewports(viewport); commandList->setScissors(full);
@@ -4120,9 +4153,9 @@ namespace gpu::renderer
                 commandList->barriers(RenderBarrierStage::GRAPHICS, std::vector<RenderTextureBarrier>{
                     RenderTextureBarrier(capture->images[1].get(), RenderTextureLayout::COLOR_WRITE),
                     RenderTextureBarrier(capture->images[2].get(), RenderTextureLayout::COLOR_WRITE)});
-                commandList->setFramebuffer(capture->framebuffers[0].get());
+                SetFramebuffer(capture->framebuffers[0].get());
                 commandList->clearColor(0, RenderColor(0, 0, 0, 0));
-                commandList->setFramebuffer(capture->framebuffers[1].get());
+                SetFramebuffer(capture->framebuffers[1].get());
                 commandList->clearColor(0, RenderColor(1, 1, 1, 1));
                 fgUiBindingExpected = true; // This diagnostic restores the same target.
                 Transition(source, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
@@ -4181,11 +4214,10 @@ namespace gpu::renderer
                     slot.bloomPrefilterTextures.push_back(std::move(dst));
                 }
                 HostTexture& dst = *slot.bloomPrefilterTextures[slot.bloomPrefilterUsed++];
-                Transition(src, RenderTextureLayout::SHADER_READ, RenderBarrierStage::GRAPHICS);
-                Transition(dst, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
+                TransitionBatch(src, RenderTextureLayout::SHADER_READ, dst, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
                 auto* set = AcquireSet(1); // Does not submit or change GPU slots.
                 set->setTexture(0, hdrSource ? hdrSource : src.texture.get(), RenderTextureLayout::SHADER_READ);
-                BindTargets(&dst, nullptr);
+                BindTargets(&dst, nullptr, plume::pass_profile::FramebufferSite::Transfer);
                 RenderViewport viewport(0.0f, 0.0f, 1280.0f, 720.0f);
                 RenderRect scissor{0, 0, 1280, 720};
                 commandList->setViewports(&viewport, 1);
@@ -4246,24 +4278,25 @@ namespace gpu::renderer
                 if (!pipeline)
                     return false;
                 if (!Begin()) return false;
-                Transition(src, RenderTextureLayout::SHADER_READ, RenderBarrierStage::GRAPHICS);
-                Transition(dst, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
+                TransitionBatch(src, RenderTextureLayout::SHADER_READ, dst, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
                 RenderDescriptorSet* set1 = AcquireSet(1);
                 set1->setTexture(0, src.texture.get(), RenderTextureLayout::SHADER_READ);
-                BindTargets(&dst, nullptr);
+                BindTargets(&dst, nullptr, plume::pass_profile::FramebufferSite::Transfer);
                 RenderViewport viewport(static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(w), static_cast<float>(h));
                 commandList->setViewports(&viewport, 1);
                 RenderRect scissor{ int32_t(x0), int32_t(y0), int32_t(x0 + w), int32_t(y0 + h) };
                 commandList->setScissors(&scissor, 1);
                 commandList->setPipeline(pipeline);
                 commandList->setGraphicsPipelineLayout(pipelineLayout.get());
-                SetConstantBuffer(0, 0);
-                SetConstantBuffer(0, 1);
-                SetConstantBuffer(0, 2);
+                if (!r8DrawOpt) {
+                    SetConstantBuffer(0, 0);
+                    SetConstantBuffer(0, 1);
+                    SetConstantBuffer(0, 2);
+                }
                 commandList->setGraphicsDescriptorSet(staticSet0.get(), 0);
                 commandList->setGraphicsDescriptorSet(set1, 1);
-                commandList->setGraphicsDescriptorSet(AcquireSet(2), 2);
-                commandList->setGraphicsDescriptorSet(AcquireSet(3), 3);
+                commandList->setGraphicsDescriptorSet(r8DrawOpt ? staticDummySets[1].get() : AcquireSet(2), 2);
+                commandList->setGraphicsDescriptorSet(r8DrawOpt ? staticDummySets[2].get() : AcquireSet(3), 3);
                 if(vulkan) commandList->setGraphicsDescriptorSet(staticSamplerSet.get(),4);
                 commandList->drawInstanced(3, 1, 0, 0);
 #if defined(LO_GPU_PLUME)
@@ -4663,7 +4696,7 @@ void main(triangle V input[3], inout TriangleStream<V> stream)
                 VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &subgroup};
                 VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
                 vkGetPhysicalDeviceProperties2(native->physicalDevice, &properties);
-                if (driver.driverID != VK_DRIVER_ID_MESA_TURNIP) return "no";
+                if (driver.driverID != VK_DRIVER_ID_MESA_TURNIP && !turboWaveOcclusion) return "no";
                 VkPhysicalDeviceFeatures features{};
                 vkGetPhysicalDeviceFeatures(native->physicalDevice, &features);
                 if (!features.fragmentStoresAndAtomics) return "no (fragment atomics unsupported)";
@@ -4848,7 +4881,9 @@ void main()
                     if (!Flush()) { ReleaseOcclusionWaiters(); return; }
                 }
                 for (uint32_t i = 0; i < kGpuSlots; ++i)
-                    if ((!listOpen || i != gpuSlot) && !RecycleSlot(i)) { ReleaseOcclusionWaiters(); return; }
+                    if ((!listOpen || i != gpuSlot) &&
+                        (!turboSelectiveOcclusion || occlusion.Waiting(gpuSlots[i].occlusionBatch)) &&
+                        !RecycleSlot(i)) { ReleaseOcclusionWaiters(); return; }
                 occlusionStats.waitUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - start).count());
             }
@@ -4944,7 +4979,7 @@ void main()
                 }
                 auto eraseAttachmentFramebuffers = [&](const RenderTexture* attachment) {
                     if (!attachment) return;
-                    lastFramebuffer = nullptr;
+                    InvalidateFramebufferLookups();
                     for (auto fb = framebuffers.begin(); fb != framebuffers.end();)
                         if (fb->first.first == attachment || fb->first.second == attachment)
                             fb = framebuffers.erase(fb);
@@ -4963,10 +4998,12 @@ void main()
                             i, vk_object_trace::Id(texture->allocationSerial), vk_object_trace::Id(image.vk),
                             vk_object_trace::Id(image.imageView), vk_object_trace::Id(s.temporalSerial), vk_object_trace::Id(s.srSubmissionSerial));
                     }
-                    eraseAttachmentFramebuffers(texture->texture.get());
+                    if (!r8DrawOpt || texture->everAttachment)
+                        eraseAttachmentFramebuffers(texture->texture.get());
                 }
                 for (auto& cache : s.textureSetCache) cache.Clear();
                 s.retiredTextures.clear();
+                s.retiredPipelines.clear();
                 s.samplerVersions.clear();
                 s.bloomPrefilterUsed = 0;
                 s.aoUses.clear();
@@ -5346,7 +5383,7 @@ void main()
             void SetConstantBuffer(uint64_t offset, uint32_t index)
             {
                 if(vulkan) {
-                    constantAddresses[index]=uploadRing->getDeviceAddress()+offset;
+                    constantAddresses[index]=uploadDeviceAddress+offset;
                     commandList->setGraphicsPushConstants(0,constantAddresses);
                 } else commandList->setGraphicsRootDescriptor(RenderBufferReference(uploadRing,offset),index);
             }
@@ -5371,8 +5408,10 @@ void main()
                 if (!overwriteAllBindings) {
                     RenderDescriptorSet* set = pool[used].get();
                     HostTexture& dummy = which == 1 ? dummyTexture2D : which == 2 ? dummyTexture3D : dummyTextureCube;
+                    set->beginBatchUpdate();
                     for (uint32_t i = 0; i < kTextureSlots; i++)
                         set->setTexture(i, dummy.texture.get(), RenderTextureLayout::SHADER_READ);
+                    set->endBatchUpdate();
                 }
                 return pool[used++].get();
             }
@@ -5432,10 +5471,12 @@ void main()
                     }
                     auto* set = pool[used].get();
                     const HostTexture& dummy = which == 1 ? dummyTexture2D : which == 2 ? dummyTexture3D : dummyTextureCube;
+                    set->beginBatchUpdate();
                     bindings[used] = texture_descriptors::RewriteBindings(bindings[used], textures, dummy.texture.get(),
                         [&](uint32_t slot, RenderTexture* texture) {
                             WriteTextureBinding(set, slot, texture);
                         });
+                    set->endBatchUpdate();
                     ++used;
                     return set;
                 };
@@ -5466,7 +5507,7 @@ void main()
                 // Saturation permanently makes this allocation unavailable.
                 if (tex.fgWriteGeneration != UINT64_MAX) ++tex.fgWriteGeneration;
             }
-            void Transition(HostTexture& tex, RenderTextureLayout layout, RenderBarrierStages stages)
+            void PrepareTextureAccess(HostTexture& tex, RenderTextureLayout layout)
             {
                 // Every use outside a pass that binds the target reads or
                 // partly overwrites it, so owed clears go first. Attachment
@@ -5477,10 +5518,92 @@ void main()
                 if (layout == RenderTextureLayout::COLOR_WRITE || layout == RenderTextureLayout::COPY_DEST ||
                     layout == RenderTextureLayout::GENERAL || layout == RenderTextureLayout::DEPTH_WRITE)
                     MarkFgWritable(tex, "writable_transition");
+            }
+            void Transition(HostTexture& tex, RenderTextureLayout layout, RenderBarrierStages stages)
+            {
+                PrepareTextureAccess(tex, layout);
                 if (tex.layout == layout)
                     return;
                 commandList->barriers(stages, RenderTextureBarrier(tex.texture.get(), layout));
                 tex.layout = layout;
+            }
+
+            void TransitionBatch(HostTexture& a, RenderTextureLayout la, HostTexture& b, RenderTextureLayout lb, RenderBarrierStages stages)
+            {
+                if (!r8DrawOpt) {
+                    Transition(a, la, stages);
+                    Transition(b, lb, stages);
+                    return;
+                }
+                PrepareTextureAccess(a, la);
+                PrepareTextureAccess(b, lb);
+                RenderTextureBarrier batch[2];
+                uint32_t count = 0;
+                if (a.layout != la) {
+                    batch[count++] = RenderTextureBarrier(a.texture.get(), la);
+                    a.layout = la;
+                }
+                if (b.layout != lb && (&b != &a || la != lb)) {
+                    batch[count++] = RenderTextureBarrier(b.texture.get(), lb);
+                    b.layout = lb;
+                }
+                if (count)
+                    commandList->barriers(stages, batch, count);
+            }
+
+            static constexpr bool vulkanPassProfileRequested = false;
+            uint64_t passProfileFromFrame = 0, passProfileNextFrame = 120;
+
+            const bool r8DrawOpt = plume::r8::Config::Get().drawOpt;
+            const bool r8ShadowD32F = plume::r8::ReadBoolEnv("LO_VK_SHADOW_D32F", plume::r8::Config::Get().master);
+            const bool turboAsyncLto = plume::r8::ReadBoolEnv("LO_VK_ASYNC_LTO", plume::r8::Config::Get().master);
+            const bool turboSelectiveOcclusion = plume::r8::ReadBoolEnv("LO_VK_SELECTIVE_OCCLUSION", plume::r8::Config::Get().master);
+            const bool turboWaveOcclusion = plume::r8::ReadBoolEnv("LO_VK_OCCLUSION_COUNTING", false);
+            const bool turboCowConstants = plume::r8::ReadBoolEnv("LO_VK_COW_CONSTANTS", plume::r8::Config::Get().master);
+            const bool turboIndexL1 = plume::r8::ReadBoolEnv("LO_VK_INDEX_L1", false);
+            uint64_t ltoUpgradesQueued = 0, ltoUpgradesCompleted = 0;
+            uint64_t previousDescWriteBatches = 0, previousDescWritesBatched = 0;
+            vulkan_diagnostics::CommandCounters previousVulkanCounters;
+            void ReportVulkanCommandCounters()
+            {
+                vulkan_diagnostics::CommandCounters current;
+                for (const auto& slot : gpuSlots)
+                    for (const auto* list : {slot.list.get(), slot.srIsolated.get(), slot.srContinuation.get()})
+                        if (list) current.Add(*static_cast<const plume::VulkanCommandList*>(list));
+                const auto delta = current.Since(previousVulkanCounters);
+                uint64_t descBatchesDelta = 0, descWritesDelta = 0;
+                if (nativeVulkan) {
+                    const auto* vkDev = static_cast<const plume::VulkanDevice*>(device);
+                    descBatchesDelta = vkDev->descriptorWriteBatches >= previousDescWriteBatches ? vkDev->descriptorWriteBatches - previousDescWriteBatches : vkDev->descriptorWriteBatches;
+                    descWritesDelta = vkDev->descriptorWritesBatched >= previousDescWritesBatched ? vkDev->descriptorWritesBatched - previousDescWritesBatched : vkDev->descriptorWritesBatched;
+                    previousDescWriteBatches = vkDev->descriptorWriteBatches;
+                    previousDescWritesBatched = vkDev->descriptorWritesBatched;
+                }
+                LOG_INFO("render binds frame={} pipeline_binds_skipped={} push_writes_skipped={} index_binds_skipped={} dynamic_attempts={} dynamic_skipped={} dyn_state_skipped={} blend_const_skipped={} desc_write_batches={} desc_writes_batched={}",
+                    frame, delta.skippedPipelineBinds, delta.skippedPushWrites, delta.skippedIndexBinds,
+                    delta.dynamicSetBindAttempts, delta.skippedDynamicSetBinds,
+                    delta.skippedDynamicStates, delta.skippedBlendConstants, descBatchesDelta, descWritesDelta);
+                LOG_INFO("render barriers frame={} batches={} active_pass_breaks={} images={} buffers={}",
+                    frame, delta.barrierBatches, delta.barrierPassBreaks, delta.imageBarriers, delta.bufferBarriers);
+                previousVulkanCounters = current;
+            }
+
+            void ReportVulkanPassProfile()
+            {
+                // Only the recording thread reads/drains these counters. No GPU queries.
+                plume::pass_profile::Snapshot total;
+                for (auto& slot : gpuSlots)
+                    for (auto* list : {slot.list.get(), slot.srIsolated.get(), slot.srContinuation.get()})
+                        if (list) {
+                            auto* vk = static_cast<plume::VulkanCommandList*>(list);
+                            if (vk->passProfile) {
+                                total.Add(*vk->passProfile);
+                                *vk->passProfile = {};
+                            }
+                        }
+                vulkan_pass_diagnostics::Log(total, passProfileFromFrame, frame);
+                passProfileFromFrame = frame + 1;
+                passProfileNextFrame = frame + 120;
             }
 
             // ---- deferred EDRAM clears (pending_clear.h) -------------------------
@@ -5490,7 +5613,7 @@ void main()
             // target (plume Vulkan: loadOp CLEAR) instead of a pass of their own.
             // Callers keep the bookkeeping that describes the contents (HDR,
             // SDR, AA, FSR alpha, restore debt) at the logical clear.
-            static bool IsDepthTarget(const HostTexture& tex) { return tex.format == RenderFormat::D32_FLOAT_S8_UINT; }
+            static bool IsDepthTarget(const HostTexture& tex) { return tex.format == RenderFormat::D32_FLOAT_S8_UINT || tex.format == RenderFormat::D32_FLOAT; }
 
             void QueueClear(HostTexture& tex, pending_clear::Op op)
             {
@@ -5509,13 +5632,31 @@ void main()
 
             // Records queued clears into the bound framebuffer, where the target
             // is colour attachment 0 or the depth attachment.
-            void ReplayClears(const HostTexture& tex, const std::vector<pending_clear::Op>& ops)
+            void ReplayClears(const HostTexture& tex, std::vector<pending_clear::Op>& ops)
             {
                 static const bool traceClearCall = getenv("LO_TRACE_CLEAR_CALL") != nullptr;
+                static const bool compactDepthClears = [] {
+                    const char* value = getenv("LO_COMPACT_DEPTH_CLEARS");
+                    const bool enabled = !value || std::string_view(value) != "0";
+                    LOG_NOTICE("renderer: final depth clear compaction={}", enabled);
+                    return enabled;
+                }();
+                static const bool compactBeforeCopy = [] {
+                    const char* value = getenv("LO_COMPACT_BEFORE_COPY");
+                    return !value || std::string_view(value) != "0";
+                }();
+                const bool depthTarget = IsDepthTarget(tex);
                 thread_local std::vector<RenderRect> rects;
-                for (const auto& op : ops) {
-                    rects.clear();
-                    for (const auto& r : op.rects) rects.push_back({r.left, r.top, r.right, r.bottom});
+                for (auto& op : ops) {
+                    const size_t before = op.rects.size();
+                    const bool compact = compactDepthClears && nativeVulkan && depthTarget && before;
+                    if (cpuTimingEnabled) { ++attachmentClearOps; attachmentRectsInput += before; }
+                    // Only mutate the queue already taken for replay. No later consumer
+                    // observes the old list; recycled storage still retains its capacity.
+                    if (!PrepareClearRects(op.rects, rects, compact, compactBeforeCopy)) continue;
+                    if (cpuTimingEnabled) attachmentRectsCopied += compact && compactBeforeCopy ? rects.size() : before;
+                    if (compact && traceClearCall)
+                        LOG_INFO("clear compact f{} allocation={} before={} after={}", frame, tex.allocationSerial, before, rects.size());
                     const RenderRect* data = rects.empty() ? nullptr : rects.data();
                     if (IsDepthTarget(tex)) {
                         if (traceClearCall)
@@ -5540,7 +5681,7 @@ void main()
                     commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(tex.texture.get(), layout));
                     tex.layout = layout;
                 }
-                commandList->setFramebuffer(FramebufferFor(depthTarget ? nullptr : &tex, depthTarget ? &tex : nullptr));
+                SetFramebuffer(FramebufferFor(depthTarget ? nullptr : &tex, depthTarget ? &tex : nullptr), plume::pass_profile::FramebufferSite::ClearReplay);
                 ReplayClears(tex, ops);
                 tex.pendingClear.Recycle(std::move(ops));
             }
@@ -5556,15 +5697,26 @@ void main()
             // with their queued clears. A queue that does not fit the pass's
             // render area (the colour extent when colour is bound) runs first on
             // the target's own framebuffer.
-            RenderFramebuffer* BindTargets(HostTexture* color, HostTexture* depth)
+            void SetFramebuffer(RenderFramebuffer* framebuffer,
+                                plume::pass_profile::FramebufferSite site = plume::pass_profile::FramebufferSite::GuestDraw)
             {
+                auto* profile = nativeVulkan ? static_cast<plume::VulkanCommandList*>(commandList)->passProfile.get() : nullptr;
+                const auto previous = profile ? std::exchange(profile->framebufferSite, site) : site;
+                commandList->setFramebuffer(framebuffer);
+                if (profile) profile->framebufferSite = previous;
+            }
+
+            RenderFramebuffer* BindTargets(HostTexture* color, HostTexture* depth,
+                                           plume::pass_profile::FramebufferSite site = plume::pass_profile::FramebufferSite::GuestDraw)
+            {
+                if (cpuTimingEnabled) ++attachmentBinds;
                 const HostTexture* area = color ? color : depth;
                 for (HostTexture* tex : {color, depth})
                     if (tex && !tex->pendingClear.Empty() &&
                         !tex->pendingClear.FitsPass(tex->width, tex->height, area->width, area->height))
                         RunPendingClears(*tex);
                 RenderFramebuffer* framebuffer = GetFramebuffer(color, depth);
-                commandList->setFramebuffer(framebuffer);
+                SetFramebuffer(framebuffer, site);
                 if (color && !color->pendingClear.Empty()) ReplayPendingClears(*color);
                 if (depth && !depth->pendingClear.Empty()) ReplayPendingClears(*depth);
                 return framebuffer;
@@ -5648,7 +5800,7 @@ void main()
                     color == RenderFormat::R16G16_FLOAT || color == RenderFormat::R16G16B16A16_FLOAT ||
                     color == RenderFormat::R32_FLOAT || color == RenderFormat::R32G32_FLOAT;
                 return key.vs != 0 && key.prim <= 32 && colorValid &&
-                    (depth == RenderFormat::UNKNOWN || depth == RenderFormat::D32_FLOAT_S8_UINT);
+                    (depth == RenderFormat::UNKNOWN || depth == RenderFormat::D32_FLOAT_S8_UINT || depth == RenderFormat::D32_FLOAT);
             }
 
             static void CheckPreparationCancel()
@@ -5976,7 +6128,9 @@ void main()
             // shaders of the known recipes on a background thread.
             void StartLibraryPrecompile()
             {
-                fastLinkPipelines = device->getCapabilities().fastLinkPipelines && !getenv("LO_NO_PIPELINE_LIBRARY");
+                const char* noPipeLibEnv = getenv("LO_NO_PIPELINE_LIBRARY");
+                const bool disablePipeLib = noPipeLibEnv && *noPipeLibEnv && std::strcmp(noPipeLibEnv, "0") != 0;
+                fastLinkPipelines = device->getCapabilities().fastLinkPipelines && !disablePipeLib;
                 LOG_INFO("renderer: graphics pipeline libraries {}", fastLinkPipelines ? "on" :
                     device->getCapabilities().fastLinkPipelines ? "off (LO_NO_PIPELINE_LIBRARY)" : "unsupported");
                 if (!fastLinkPipelines) return;
@@ -6024,6 +6178,7 @@ void main()
                 }
                 if (items.empty()) return;
                 if (loading) LOG_INFO("renderer: pipeline libraries: {} recipes, {} make their shader modules on the library thread", items.size(), loading);
+                const uint32_t totalLibraries = uint32_t(items.size());
                 libraryPrecompile.thread = std::thread([this, items = std::move(items)] {
                     os::SetCurrentThreadName("Pipeline Libraries");
                     const auto started = std::chrono::steady_clock::now();
@@ -6035,21 +6190,50 @@ void main()
                         ++done;
                         if (!item.needVs && !item.needPs) {
                             if (!device->prepareGraphicsPipelineLibraries(item.desc)) ++failed;
+                            libraryPrecompile.completed.store(uint32_t(done), std::memory_order_relaxed);
                             continue;
                         }
                         if (!std::exchange(readerTried, true)) reader = OpenPackReader();
                         if ((item.needVs && !NeedShaderJob(*item.needVs, reader.get())) ||
-                            (item.needPs && !NeedShaderJob(*item.needPs, reader.get()))) { ++failed; continue; }
+                            (item.needPs && !NeedShaderJob(*item.needPs, reader.get()))) {
+                            ++failed;
+                            libraryPrecompile.completed.store(uint32_t(done), std::memory_order_relaxed);
+                            continue;
+                        }
                         auto desc = DescribeWithShaderJobs(item.key, item.vs, item.ps, item.needVs.get(), item.needPs.get(), true);
                         if (!device->prepareGraphicsPipelineLibraries(desc)) ++failed;
+                        libraryPrecompile.completed.store(uint32_t(done), std::memory_order_relaxed);
                     }
                     LOG_INFO("renderer: pipeline libraries for {} of {} recipes, {} failed, {:.0f} ms", done, items.size(), failed,
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+                    libraryPrecompile.finished.store(true, std::memory_order_release);
                 });
+                // The explicit synchronous diagnostic/preparation mode also
+                // waits for libraries. Normal startup keeps its background path.
+                if (synchronousPreparation) {
+                    while (!libraryPrecompile.finished.load(std::memory_order_acquire)) {
+                        video::PumpEvents();
+                        if (video::ShaderPreparationSkipped()) libraryPrecompile.stop = true;
+                        video::SetShaderPreparationProgress(libraryPrecompile.completed.load(std::memory_order_relaxed),
+                            totalLibraries, video::PreparationStage::Pipelines, video::PreparationUnit::Pipelines);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    libraryPrecompile.thread.join();
+                    video::SetShaderPreparationProgress(0, 0);
+                    LOG_NOTICE("renderer: pipeline library preparation joined before gameplay completed={} total={} skipped={}",
+                        libraryPrecompile.completed.load(std::memory_order_relaxed), totalLibraries, libraryPrecompile.stop.load());
+                }
             }
 
             // Enables the backend's persistent pipeline cache, seeded from its file.
             // Returns a short status for the preparation summary.
+            size_t DriverCacheLimit() const
+            {
+                const char* value = getenv("LO_PC_VULKAN_CACHE_384");
+                return gpu::driver_pipeline_cache::WindowsLimit(nativeVulkan,
+                    !value || std::string_view(value) != "0");
+            }
+
             std::string LoadDriverPipelineCache()
             {
                 namespace dpc = gpu::driver_pipeline_cache;
@@ -6063,7 +6247,7 @@ void main()
                 const auto started = std::chrono::steady_clock::now();
                 std::vector<uint8_t> data;
                 std::string error, state = "empty";
-                const auto status = dpc::Read(path, data, error);
+                const auto status = dpc::Read(path, data, error, DriverCacheLimit());
                 if (status == dpc::ReadStatus::IoError) LOG_WARNING("renderer: driver pipeline cache {}: {}", path.string(), error);
                 if (status == dpc::ReadStatus::TooLarge) state = "over the size cap, replaced";
 #if defined(LO_GPU_PLUME)
@@ -6083,6 +6267,7 @@ void main()
                 if (!data.empty()) state = accepted ? "loaded" : "rejected by the driver, replaced";
                 driverCacheBytes = accepted ? data.size() : 0;
                 driverCachePath = path;
+                LOG_NOTICE("PC driver cache: status={} bytes={} cap_mib={}", state, data.size(), DriverCacheLimit() >> 20);
                 return fmt::format("{} {} ({} bytes, {:.0f} ms)", name, state, data.size(),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
             }
@@ -6109,30 +6294,35 @@ void main()
             {
                 namespace dpc = gpu::driver_pipeline_cache;
                 const size_t previous = driverCacheBytes;
+                const size_t limit = DriverCacheLimit();
                 const size_t size = device->getPipelineCacheSize();
                 if (size && size <= previous) return {};
                 // Exporting allocates a second copy (and backend slack) before
                 // the file cap below can reject it. Skip known oversized caches
                 // before that allocation, especially on memory-limited devices.
-                if (size > dpc::kMaxBytes) {
+                if (size > limit) {
                     driverCacheBytes = size; // warn again only after it grows further
-                    return fmt::format("{} bytes exceed the {} MB cap; keeping the file", size, dpc::kMaxBytes >> 20);
+                    return fmt::format("{} bytes exceed the {} MB cap; keeping the file", size, limit >> 20);
                 }
                 std::vector<uint8_t> data;
                 try {
-                    if (!device->getPipelineCacheData(data) || data.size() <= previous) return {};
+                    const bool exported = nativeVulkan
+                        ? static_cast<VulkanDevice*>(device)->getPipelineCacheDataBounded(data, limit)
+                        : device->getPipelineCacheData(data);
+                    if (!exported || data.size() <= previous) return {};
                 } catch (const std::exception& e) {
                     // The async caller polls future.get() on the render thread.
                     // Release a partial blob before allocating the error text.
                     std::vector<uint8_t>().swap(data);
                     return fmt::format("driver cache export failed: {}", e.what());
                 }
-                if (!dpc::ShouldWrite(data.size(), previous)) {
+                if (!dpc::ShouldWrite(data.size(), previous, limit)) {
                     driverCacheBytes = data.size(); // warn again only after it grows further
-                    return fmt::format("{} bytes exceed the {} MB cap; keeping the file", data.size(), dpc::kMaxBytes >> 20);
+                    return fmt::format("{} bytes exceed the {} MB cap; keeping the file", data.size(), limit >> 20);
                 }
                 std::string error;
-                if (!dpc::Write(driverCachePath, data, error)) return error;
+                if (!dpc::Write(driverCachePath, data, error, limit)) return error;
+                LOG_NOTICE("PC driver cache: saved bytes={} previous={} cap_mib={}", data.size(), previous, limit >> 20);
                 driverCacheBytes = data.size();
                 return {};
             }
@@ -6648,6 +6838,21 @@ void main()
 
             // Render thread: publishes finished shader modules, queues the recipes
             // that were waiting for them and moves finished pipelines into the draw cache.
+            void QueueLtoUpgrade(PipelineSlot& slot, const PipelineKey& key, Shader* vs, Shader* ps)
+            {
+                if (!nativeVulkan || !fastLinkPipelines || !turboAsyncLto || !slot.fastLinked || slot.ltoQueued)
+                    return;
+                if (!vs || (key.ps && !ps)) return;
+                slot.ltoQueued = true;
+                auto job = std::make_shared<PrefetchJob>();
+                job->kind = PrefetchJob::Startup; // lowest priority, capped worker slot
+                job->ltoUpgrade = true;
+                job->key = key;
+                job->desc = DescribeForCreation(key, vs, ps, false, false); // monolithic LTO
+                ++ltoUpgradesQueued;
+                QueuePrefetchJobs({ std::move(job) });
+            }
+
             void HarvestPrefetch()
             {
                 std::vector<std::shared_ptr<PrefetchJob>> finished;
@@ -6674,6 +6879,18 @@ void main()
                         FinishSpecialisation(job);
                         continue;
                     }
+                    if (job.ltoUpgrade) {
+                        if (job.pipeline) {
+                            if (auto pit = pipelines.find(job.key); pit != pipelines.end() && pit->second.fastLinked) {
+                                // Retiring into current Gpu() guarantees FIFO completion after all earlier submits.
+                                Gpu().retiredPipelines.push_back(std::move(pit->second.pipeline));
+                                pit->second.pipeline = std::move(job.pipeline);
+                                pit->second.fastLinked = false;
+                                ++ltoUpgradesCompleted;
+                            }
+                        }
+                        continue;
+                    }
                     const auto it = prefetchJobs.find(job.key);
                     if (it == prefetchJobs.end() || it->second != done) continue;
                     for (const auto* need : { &job.needVs, &job.needPs })
@@ -6688,6 +6905,12 @@ void main()
                             if (pipelineMissVerbose) unusedSiblings.insert(job.key);
                         }
                         if (job.batch && job.batch->startup) preparedPipelineKeys.insert(job.key);
+                        slot->second.fastLinked = job.desc.fastLink;
+                        if (job.desc.fastLink && turboAsyncLto) {
+                            Shader* uVs = nullptr; Shader* uPs = nullptr;
+                            if (FindRecipeShaders(job.key, uVs, uPs, nullptr) == RecipeShaderState::Ready)
+                                QueueLtoUpgrade(slot->second, job.key, uVs, uPs);
+                        }
                         SeedSpecialisations(slot->second, job.key, nullptr, nullptr);
                     }
                     prefetchJobs.erase(it);
@@ -7742,7 +7965,7 @@ void main()
                     restoreDebt = {};
                     promotionPool.clear();
                     framebuffers.clear();
-                    lastFramebuffer = nullptr;
+                    InvalidateFramebufferLookups();
                     renderTargets.clear();
                     // Resolves stand in for guest memory: the GPU-only path
                     // never writes their pixels back to RAM. A paused scene
@@ -7750,7 +7973,7 @@ void main()
                     // the guest resolves again (including k_24_8_FLOAT depth).
                     // Keep those pixels and their original scale; the next
                     // resolve replaces an allocation when its size changes.
-                    // Only the old frame-plan/FG lineage becomes invalid.
+                    // Only the old frame-plan/FG lineage becomes invalid (#726).
                     for (auto& [base, surfaces] : resolved)
                         for (auto& surface : surfaces) {
                             InvalidateFgResolve(surface);
@@ -7865,7 +8088,8 @@ void main()
                     // A catalog publication can arrive after a target's first
                     // use. Test its effective mapping before returning a cache
                     // hit so the old native/square allocation is never reused.
-                    if (it->second->guestHeight >= height && it->second->resolutionSize == desiredSize) {
+                    const RenderFormat desiredFormat = depth ? ((role == resolution::TargetRole::Shadow && r8ShadowD32F) ? RenderFormat::D32_FLOAT : RenderFormat::D32_FLOAT_S8_UINT) : ClassHostFormat(colorClass);
+                    if (it->second->guestHeight >= height && it->second->resolutionSize == desiredSize && it->second->format == desiredFormat) {
                         it->second->shadowMap = role == resolution::TargetRole::Shadow;
                         return it->second.get();
                     }
@@ -7878,7 +8102,8 @@ void main()
                 consecutiveResolveCopies.Invalidate();
                 auto tex = std::make_unique<HostTexture>();
                 tex->allocationSerial = ++nextTargetAllocation;
-                tex->format = depth ? RenderFormat::D32_FLOAT_S8_UINT : ClassHostFormat(colorClass);
+                const bool useShadowD32F = depth && role == resolution::TargetRole::Shadow && r8ShadowD32F;
+                tex->format = depth ? (useShadowD32F ? RenderFormat::D32_FLOAT : RenderFormat::D32_FLOAT_S8_UINT) : ClassHostFormat(colorClass);
                 tex->guestWidth = pitch;
                 tex->guestHeight = effectiveHeight;
                 tex->resolutionSize = desiredSize;
@@ -7909,8 +8134,7 @@ void main()
                     const uint32_t copyWidth = oldTarget->width;
                     const uint32_t copyHeight = oldTarget->height;
                     if (copyWidth > 0 && copyHeight > 0) {
-                        Transition(*oldTarget, RenderTextureLayout::COPY_SOURCE, RenderBarrierStage::COPY);
-                        Transition(*tex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                        TransitionBatch(*oldTarget, RenderTextureLayout::COPY_SOURCE, *tex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
                         RenderBox box{ 0, 0, int32_t(copyWidth), int32_t(copyHeight), 0, 1 };
                         commandList->copyTextureRegion(
                             RenderTextureCopyLocation::Subresource(tex->texture.get()),
@@ -7970,15 +8194,37 @@ void main()
                 return FramebufferFor(color, depth);
             }
 
+            // Both non-owning lookups must forget framebuffers before their
+            // entries can be reused after retirement or a full resource reset.
+            void InvalidateFramebufferLookups()
+            {
+                lastFramebuffer = nullptr;
+                attachmentHotCache.Clear();
+            }
+
             RenderFramebuffer* FramebufferFor(HostTexture* color, HostTexture* depth)
             {
                 const std::pair<const RenderTexture*, const RenderTexture*> key(
                     color ? color->texture.get() : nullptr, depth ? depth->texture.get() : nullptr);
-                if (lastFramebuffer && key == lastFramebufferKey)
+                if (lastFramebuffer && key == lastFramebufferKey) {
+                    if (cpuTimingEnabled) ++attachmentLastHits;
                     return lastFramebuffer;
+                }
+                static const bool hotCacheEnabled = [] {
+                    const char* value = getenv("LO_ATTACHMENT_HOT_CACHE");
+                    return !value || std::string_view(value) != "0";
+                }();
+                const bool useHotCache = nativeVulkan && hotCacheEnabled;
+                if (useHotCache) if (auto* cached = attachmentHotCache.Find(key.first, key.second)) {
+                    if (cpuTimingEnabled) ++attachmentHotHits;
+                    lastFramebufferKey = key;
+                    return lastFramebuffer = cached;
+                }
+                if (cpuTimingEnabled) ++attachmentMapLookups;
                 auto it = framebuffers.find(key);
                 if (it != framebuffers.end()) {
                     lastFramebufferKey = key;
+                    if (useHotCache) attachmentHotCache.Store(key.first, key.second, it->second.get());
                     return lastFramebuffer = it->second.get();
                 }
                 if (nativeVulkan && vk_object_trace::Permit()) {
@@ -7990,12 +8236,19 @@ void main()
                         d ? vk_object_trace::Id(d->vk) : 0ull, d ? vk_object_trace::Id(d->imageView) : 0ull,
                         depth ? depth->width : 0u, depth ? depth->height : 0u);
                 }
+                if (color) color->everAttachment = true;
+                if (depth) depth->everAttachment = true;
                 const RenderTexture* colors[1] = { key.first };
                 RenderFramebufferDesc desc(colors, color ? 1u : 0u, key.second);
                 ++recordFramebufferCreates;
                 auto fb = device->createFramebuffer(desc);
                 RenderFramebuffer* result = fb.get();
                 framebuffers.emplace(key, std::move(fb));
+                if (useHotCache && result) attachmentHotCache.Store(key.first, key.second, result);
+                if (result) {
+                    lastFramebufferKey = key;
+                    lastFramebuffer = result;
+                }
                 return result;
             }
 
@@ -8088,6 +8341,13 @@ void main()
                     LOG_INFO("[mods] frame {}: {} texture replacements read in the background ({:.1f} MB in {:.1f} ms, slowest {:016x} {:.1f} MB in {:.1f} ms, longest wait {:.0f} ms), {} queued",
                         frame, c.arrived, c.arrivedBytes / 1048576.0, c.arrivedMs, c.slowestFingerprint, c.slowestBytes / 1048576.0, c.slowestMs,
                         c.longestWaitMs, replacementsQueued.size());
+                if (replacementDeferrals || replacementBudget.bytes)
+                    LOG_INFO("PC texture budget frame={} uploaded={} staged_bytes={} deferred={} deferred_bytes={} "
+                        "progress={} upload_ms={:.3f} ring_rewinds={}", frame, c.uploads, replacementBudget.bytes,
+                        replacementDeferrals, replacementDeferredBytes, replacementBudget.usedProgress, c.uploadMs, c.ringRewinds);
+                replacementBudget = {};
+                replacementDeferrals = 0;
+                replacementDeferredBytes = 0;
                 c = {};
             }
 
@@ -8196,14 +8456,55 @@ void main()
 
             // Whether a texture showing its original should be re-created, which
             // takes the payload: read, or dropped unused and so requested again.
+            static gpu::texture_replacement_budget::Layout ReplacementLayout(
+                const modding::TextureData& data, uint32_t format, uint32_t guestLevels)
+            {
+                const bool bc = data.dxgiFormat != 0;
+                const auto bytes = bc ? modding::TextureBcBytesPerBlock(data.dxgiFormat) : format == 2 ? 1u : 4u;
+                return gpu::texture_replacement_budget::MakeLayout(data.width, data.height, bc,
+                    bytes, uint32_t(data.levels.size()), guestLevels, data.scale);
+            }
+
+            gpu::texture_replacement_budget::Decision CheckReplacementBudget(HostTexture& tex,
+                const gpu::texture_replacement_budget::Layout& layout)
+            {
+                using namespace gpu::texture_replacement_budget;
+                // Let the upload path handle invalid footprints as it did before.
+                if (layout.LevelBytes(0) > kUploadRingSize - kUploadHeadroom) return Decision::Admit;
+                const auto age = tex.replacementDeferredSince == UINT64_MAX ? 0 : frame - tex.replacementDeferredSince;
+                const auto bytes = layout.PackedBytes();
+                const auto decision = replacementBudget.Check(bytes, Gpu().uploadOffset,
+                    kUploadRingSize - kUploadHeadroom, age);
+                if (decision == Decision::Defer && tex.replacementDeferredFrame != frame) {
+                    if (tex.replacementDeferredSince == UINT64_MAX) tex.replacementDeferredSince = frame;
+                    tex.replacementDeferredFrame = frame;
+                    ++replacementDeferrals;
+                    replacementDeferredBytes += bytes;
+                }
+                return decision;
+            }
+
             bool ReplacementArrived(HostTexture& tex)
             {
                 const uint64_t fingerprint = tex.replacementPending;
-                if (replacementsQueued.contains(fingerprint)) return false;
+                if (tex.replacementDeferredFrame == frame || replacementsQueued.contains(fingerprint)) return false;
                 if (replacementsMissing.contains(fingerprint) || textureReplacementFailures.contains(fingerprint))
                 {
                     tex.replacementPending = 0;
                     return false;
+                }
+                if (UseReplacementBudget()) {
+                    auto ready = replacementsReady.find(fingerprint);
+                    if (ready != replacementsReady.end()) {
+                        const auto layout = ReplacementLayout(ready->second.data, ready->second.format,
+                            tex.replacementGuestLevels);
+                        if (CheckReplacementBudget(tex, layout) == gpu::texture_replacement_budget::Decision::Defer) {
+                            // The cached guest texture remains valid and the ready payload
+                            // should survive normal expiry while a visible draw is deferred.
+                            ready->second.frame = frame;
+                            return false;
+                        }
+                    }
                 }
                 return true;
             }
@@ -8260,10 +8561,11 @@ void main()
             }
 
             // The default budget follows the loaded texture replacements
-            // (texture_budget::LimitsFor), so a mod list saved in game turns it on or off.
+            // (texture_budget::LimitsFor), so a mod list saved in game turns it on or off (#759).
             void UpdateTextureBudget()
             {
-                const auto limits = texture_budget::LimitsFor(textureBudgetVideoMemory, textureBudgetLimitMib,
+                const char* overrideMib = textureBudgetLimitMib.empty() ? nullptr : textureBudgetLimitMib.c_str();
+                const auto limits = texture_budget::LimitsFor(textureBudgetVideoMemory, overrideMib,
                     modding::HasTextureReplacements());
                 if (limits.hardBytes == textureBudget.hardBytes && limits.softBytes == textureBudget.softBytes) return;
                 textureBudget = limits;
@@ -8279,7 +8581,8 @@ void main()
             // so revalidation keeps the entry until the title rewrites the data.
             // Failed: commands may already reference tex.texture; retire it.
             ReplacementUpload UploadTextureReplacement(HostTexture& tex, const modding::TextureData& data,
-                uint64_t fingerprint, uint32_t format, uint32_t width, uint32_t height, uint32_t guestLevels)
+                uint64_t fingerprint, uint32_t format, uint32_t width, uint32_t height,
+                const gpu::texture_replacement_budget::Layout& layout)
             {
                 // Type 1 (RGBA8): G8 stays R8_UNORM with the payload's red channel.
                 // DXT1/3/5 become RGBA8 as is. A8R8G8B8 uploads the guest's
@@ -8298,27 +8601,11 @@ void main()
                 case modding::kTextureBc7: hostFormat = RenderFormat::BC7_UNORM; break;
                 default: break;
                 }
-                const uint32_t block = bc ? 4 : 1;
-                const uint32_t bytesPerBlock = bc ? modding::TextureBcBytesPerBlock(data.dxgiFormat) : format == 2 ? 1 : 4;
-                // The guest chain depth plus the extra top levels: minification
-                // never goes below the original's smallest level.
-                uint32_t levelCount = std::min<uint32_t>(uint32_t(data.levels.size()),
-                    guestLevels + uint32_t(std::countr_zero(data.scale)));
-                // Block-compressed chains stop before a level stops being whole
-                // blocks, as guest uploads do, so every footprint is valid on
-                // D3D12 and Vulkan. Level 0 is a multiple of 4 (reader).
-                if (bc)
-                    for (uint32_t level = 1; level < levelCount; level++)
-                        if (const uint32_t w = data.width >> level, h = data.height >> level; !w || !h || w % 4 || h % 4)
-                        {
-                            levelCount = level;
-                            break;
-                        }
-                auto blocksX = [&](uint32_t level) { return (std::max(1u, data.width >> level) + block - 1) / block; };
-                auto blockRows = [&](uint32_t level) { return (std::max(1u, data.height >> level) + block - 1) / block; };
-                auto pitch = [&](uint32_t level) { return (blocksX(level) * bytesPerBlock + 255) & ~255u; };
+                const uint32_t block = layout.block;
+                const uint32_t bytesPerBlock = layout.bytesPerBlock;
+                const uint32_t levelCount = layout.levels;
                 for (uint32_t level = 0; level < levelCount; level++)
-                    if (uint64_t(pitch(level)) * blockRows(level) + kUploadHeadroom > kUploadRingSize)
+                    if (layout.LevelBytes(level) + kUploadHeadroom > kUploadRingSize)
                     {
                         LOG_WARNING("[mods] texture {:016x} replacement {}x{} exceeds the upload ring; using original", fingerprint, data.width, data.height);
                         return ReplacementUpload::Skipped;
@@ -8334,29 +8621,59 @@ void main()
                 tex.format = hostFormat;
                 for (uint32_t level = 0; level < levelCount; level++)
                 {
-                    const uint32_t w = std::max(1u, data.width >> level), h = std::max(1u, data.height >> level);
-                    const uint32_t rowPitch = pitch(level), rows = blockRows(level);
+                    const uint32_t w = layout.Width(level), h = layout.Height(level);
+                    const uint32_t rowPitch = layout.Pitch(level), rows = layout.Rows(level);
                     // One level at a time: a large one may Flush/Begin, which swaps
                     // the ring, mapping and command list read below.
                     const uint64_t offset = Upload(nullptr, size_t(rowPitch) * rows, 512, kUploadHeadroom);
                     if (offset == UINT64_MAX)
                         return ReplacementUpload::Failed;
-                    for (uint32_t y = 0; y < rows; y++)
+                    const size_t bcRowBytes = bc ? size_t(layout.BlocksX(level)) * bytesPerBlock : 0;
+                    if (r8DrawOpt && bc && rowPitch == bcRowBytes)
                     {
-                        uint8_t* dst = uploadMapped + offset + size_t(y) * rowPitch;
-                        if (bc)
+                        memcpy(uploadMapped + offset, data.levels[level].data(), size_t(rows) * rowPitch);
+                    }
+                    else if (r8DrawOpt && !bc && format != 2 && format != 6 && rowPitch == size_t(w) * 4)
+                    {
+                        memcpy(uploadMapped + offset, data.levels[level].data(), size_t(rows) * rowPitch);
+                    }
+                    else
+                    {
+                        thread_local std::vector<uint8_t> wcRowScratch;
+                        if (r8DrawOpt && !bc && (format == 2 || format == 6))
+                            wcRowScratch.resize(format == 2 ? size_t(w) : size_t(w) * 4);
+                        for (uint32_t y = 0; y < rows; y++)
                         {
-                            const size_t rowBytes = size_t(blocksX(level)) * bytesPerBlock;
-                            memcpy(dst, data.levels[level].data() + y * rowBytes, rowBytes);
-                            continue;
+                            uint8_t* dst = uploadMapped + offset + size_t(y) * rowPitch;
+                            if (bc)
+                            {
+                                memcpy(dst, data.levels[level].data() + y * bcRowBytes, bcRowBytes);
+                                continue;
+                            }
+                            const uint8_t* src = data.levels[level].data() + size_t(y) * w * 4;
+                            if (format == 2)
+                            {
+                                if (r8DrawOpt) {
+                                    uint8_t* tmp = wcRowScratch.data();
+                                    for (uint32_t x = 0; x < w; x++) tmp[x] = src[x * 4];
+                                    memcpy(dst, tmp, w);
+                                } else {
+                                    for (uint32_t x = 0; x < w; x++) dst[x] = src[x * 4];
+                                }
+                            }
+                            else if (format == 6)
+                            {
+                                if (r8DrawOpt) {
+                                    uint8_t* tmp = wcRowScratch.data();
+                                    for (uint32_t x = 0; x < w; x++, src += 4, tmp += 4) { tmp[0] = src[2]; tmp[1] = src[1]; tmp[2] = src[0]; tmp[3] = src[3]; }
+                                    memcpy(dst, wcRowScratch.data(), size_t(w) * 4);
+                                } else {
+                                    for (uint32_t x = 0; x < w; x++, src += 4, dst += 4) { dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3]; }
+                                }
+                            }
+                            else
+                                memcpy(dst, src, size_t(w) * 4);
                         }
-                        const uint8_t* src = data.levels[level].data() + size_t(y) * w * 4;
-                        if (format == 2)
-                            for (uint32_t x = 0; x < w; x++) dst[x] = src[x * 4];
-                        else if (format == 6)
-                            for (uint32_t x = 0; x < w; x++, src += 4, dst += 4) { dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3]; }
-                        else
-                            memcpy(dst, src, size_t(w) * 4);
                     }
                     texBytes += size_t(rowPitch) * rows;
                     tex.cacheBytes += size_t(rowPitch) * rows;
@@ -8605,8 +8922,7 @@ void main()
                         // view still holds this exact copy.
                         if (!rs->writeOrdinal || view->viewSourceOrdinal != rs->writeOrdinal ||
                             view->viewSource != rs->tex->texture.get() || view->viewSourceAllocation != rs->tex->allocationSerial) {
-                            Transition(*rs->tex, RenderTextureLayout::COPY_SOURCE, RenderBarrierStage::COPY);
-                            Transition(*view, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                            TransitionBatch(*rs->tex, RenderTextureLayout::COPY_SOURCE, *view, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
                             RenderBox box{ 0, 0, int32_t(physicalWidth), int32_t(physicalHeight), 0, 1 };
                             commandList->copyTextureRegion(RenderTextureCopyLocation::Subresource(view->texture.get()),
                                 RenderTextureCopyLocation::Subresource(rs->tex->texture.get()), 0, 0, 0, &box);
@@ -8624,6 +8940,7 @@ void main()
                     Transition(*rs->tex, RenderTextureLayout::SHADER_READ, RenderBarrierStage::GRAPHICS);
                     return rs->tex.get();
                 }
+                uint64_t pendingFingerprint = 0, deferredSince = UINT64_MAX;
                 auto& recentTexture = textureLookups[TextureKeyHash{}(key) & (textureLookups.size() - 1)];
                 auto it = recentTexture.version == texturesVersion && recentTexture.key == key ? recentTexture.it : textures.find(key);
                 if (it != textures.end())
@@ -8644,7 +8961,12 @@ void main()
                     // already dropped the entry (InvalidateRange).
                     bool examine = false;
                     if (!replacementArrived && cached->guestBytes != 0 && cached->checkedFrame != frame) {
-                        const uint32_t written = GuestWriteGeneration(*cached);
+                        const uint32_t published = guest_writes::Published();
+                        uint32_t written = cached->writeGeneration;
+                        if (!r8DrawOpt || published != cached->writePublished) {
+                            written = GuestWriteGeneration(*cached);
+                            cached->writePublished = published;
+                        }
                         examine = !tiled || cached->checkedFrame + 1 < frame || written != cached->writeGeneration;
                         cached->checkedFrame = frame;
                         cached->writeGeneration = written;
@@ -8663,6 +8985,10 @@ void main()
                         return SelectControllerAtlas(cached, bindingInfo);
                     }
                     if (!replacementArrived) textureReuploads++;
+                    else if (cached->modsEpoch == textureModsEpoch) {
+                        pendingFingerprint = cached->replacementPending;
+                        deferredSince = cached->replacementDeferredSince;
+                    }
                     textureCacheBytes -= it->second->cacheBytes;
                     Gpu().retiredTextures.push_back(std::move(it->second));
                     textures.erase(it);
@@ -8855,30 +9181,44 @@ void main()
                 tex->guestFullHash = FullGuestHash(*tex);
                 tex->nextFullScanFrame = texture_cache::FirstFullScanFrame(frame, tex->guestAddress);
                 if (replaceable && !tex->controllerAtlasRecognized && AnyNonZero(staging.data(), rowPitch, baseRowBytes, blocksY))
+                {
+                    tex->replacementGuestLevels = uint32_t(levels.size());
+                    if (pendingFingerprint == fingerprint) tex->replacementDeferredSince = deferredSince;
                     if (const auto* replacement = FindTextureReplacement(*tex, fingerprint, format, width, height))
                     {
-                        const auto uploadStart = std::chrono::steady_clock::now();
-                        const uint64_t rewinds = uploadRingRewinds;
-                        const auto uploaded = UploadTextureReplacement(*tex, *replacement, fingerprint, format, width, height,
-                            uint32_t(levels.size()));
-                        replacementCost.uploads++;
-                        replacementCost.uploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count();
-                        replacementCost.ringRewinds += uploadRingRewinds - rewinds;
-                        if (uploaded == ReplacementUpload::Failed)
+                        using gpu::texture_replacement_budget::Decision;
+                        const auto layout = ReplacementLayout(*replacement, format, tex->replacementGuestLevels);
+                        const bool budgeted = UseReplacementBudget();
+                        const auto decision = budgeted ? CheckReplacementBudget(*tex, layout) : Decision::Admit;
+                        if (decision == Decision::Defer)
+                            tex->replacementPending = fingerprint;
+                        else
                         {
-                            Gpu().retiredTextures.push_back(std::move(tex));
-                            return nullptr;
+                            const auto uploadStart = std::chrono::steady_clock::now();
+                            const uint64_t rewinds = uploadRingRewinds;
+                            const auto uploaded = UploadTextureReplacement(*tex, *replacement, fingerprint, format, width, height,
+                                layout);
+                            replacementCost.uploads++;
+                            replacementCost.uploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count();
+                            replacementCost.ringRewinds += uploadRingRewinds - rewinds;
+                            if (uploaded == ReplacementUpload::Failed)
+                            {
+                                Gpu().retiredTextures.push_back(std::move(tex));
+                                return nullptr;
+                            }
+                            if (uploaded == ReplacementUpload::Uploaded)
+                            {
+                                if (budgeted) replacementBudget.Commit(decision, layout.PackedBytes());
+                                HostTexture* result = tex.get();
+                                textureCacheBytes += tex->cacheBytes;
+                                textures.emplace(key, std::move(tex));
+                                ++texturesVersion;
+                                return SelectControllerAtlas(result, bindingInfo);
+                            }
+                            textureReplacementFailures.insert(fingerprint);
                         }
-                        if (uploaded == ReplacementUpload::Uploaded)
-                        {
-                            HostTexture* result = tex.get();
-                            textureCacheBytes += tex->cacheBytes;
-                            textures.emplace(key, std::move(tex));
-                            ++texturesVersion;
-                            return SelectControllerAtlas(result, bindingInfo);
-                        }
-                        textureReplacementFailures.insert(fingerprint);
                     }
+                }
                 // Without device BC support the guest side above stays on 4x4
                 // blocks; each uploaded level is decoded into an RGBA8 staging
                 // of the same texel size and the host texture is RGBA8 (#214).
@@ -8957,20 +9297,11 @@ void main()
             }
 
             // Frame end: gives back video memory held by textures no draw has used
-            // for a while (texture_budget.h). A texture that returns is made again
+            // for a while (texture_budget.h, #759). A texture that returns is made again
             // from guest memory, and a mod payload is read again in the background
             // while the original shows. A controller atlas keeps its children.
             void EnforceTextureBudget()
             {
-                const uint64_t logStep = 256ull << 20;
-                const uint64_t logDelta = textureCacheBytes > textureBudgetLoggedBytes
-                    ? textureCacheBytes - textureBudgetLoggedBytes : textureBudgetLoggedBytes - textureCacheBytes;
-                if (logDelta >= logStep || textureBudgetReleasedBytes - textureBudgetLoggedReleased >= logStep) {
-                    textureBudgetLoggedBytes = textureCacheBytes;
-                    textureBudgetLoggedReleased = textureBudgetReleasedBytes;
-                    LOG_NOTICE("renderer: texture cache {} MiB in {} textures, {} released so far ({} MiB)",
-                        textureCacheBytes >> 20, textures.size(), textureBudgetReleased, textureBudgetReleasedBytes >> 20);
-                }
                 if (!textureBudget.hardBytes || textureCacheBytes <= textureBudget.softBytes || frame < nextTextureBudgetFrame) return;
                 auto& candidates = textureBudgetScratch;
                 candidates.clear();
@@ -9136,6 +9467,7 @@ void main()
                 }
                 if (!unusedSiblings.empty() && unusedSiblings.erase(key)) ++workerStats.hits;
                 lastPipelineKey = key;
+                lastPipelineIdentity = &key;
                 lastPipelineSlot = &slot;
                 return slot.pipeline.get();
             }
@@ -9288,20 +9620,20 @@ void main()
             RenderPipeline* GetPipeline(const PipelineKey& drawKey, Shader* vs, Shader* ps, RenderFormat, RenderFormat, bool mayDefer = false)
             {
                 auto& recent = pipelineLookups[PipelineLookupIndex(drawKey)];
-                if (recent.slot && recent.raw == drawKey) return PipelineHit(*recent.slot, recent.key);
+                if (recent.slot && recent.raw == drawKey) return PipelineHit(*recent.slot, *recent.key);
                 const PipelineKey key = gpu::pipeline_cache::Normalize(drawKey);
-                const auto hit = [&](PipelineSlot& slot) {
-                    recent = {drawKey, key, &slot};
-                    return PipelineHit(slot, key);
+                const auto hit = [&](PipelineSlot& slot, const PipelineKey& identity) {
+                    recent = {drawKey, &identity, &slot};
+                    return PipelineHit(slot, identity);
                 };
                 // Consecutive draws often repeat the key; skip the map lookup.
-                if (lastPipelineSlot && key == lastPipelineKey) return hit(*lastPipelineSlot);
+                if (lastPipelineSlot && key == lastPipelineKey) return hit(*lastPipelineSlot, *lastPipelineIdentity);
                 auto it = pipelines.find(key);
-                if (it != pipelines.end()) return hit(it->second);
+                if (it != pipelines.end()) return hit(it->second, it->first);
                 ScopedTimer timer{ tPipeline, cpuTimingEnabled };
                 if (!prefetchPool.workers.empty()) {
                     HarvestPrefetch();
-                    if (it = pipelines.find(key); it != pipelines.end()) return hit(it->second);
+                    if (it = pipelines.find(key); it != pipelines.end()) return hit(it->second, it->first);
                 }
                 const bool defer = mayDefer && pipelineAsync;
                 const auto started = std::chrono::steady_clock::now();
@@ -9336,7 +9668,11 @@ void main()
                 RenderPipeline* result = pipeline.get();
                 // A failed speculative creation must not poison the draw cache.
                 if (result) {
-                    pipelines.emplace(key, PipelineSlot{ std::move(pipeline), sceneSerial, record_timing::Origin::Created });
+                    auto [pit, inserted] = pipelines.emplace(key, PipelineSlot{ std::move(pipeline), sceneSerial, record_timing::Origin::Created });
+                    if (inserted && fastLinkPipelines) {
+                        pit->second.fastLinked = true;
+                        QueueLtoUpgrade(pit->second, key, vs, ps);
+                    }
                     NoteRecipeUse(key);
                 }
                 return result;
@@ -9391,7 +9727,7 @@ void main()
                         LOG_INFO("renderer: polygon offset vs={:016x} ps={:016x} mode={:#x} depth={:#x} bias={} slope={}",
                             key.vs, key.ps, key.modeCull, key.depthControl, key.depthBias, desc.slopeScaledDepthBias);
                 }
-                desc.stencilEnabled = (depthControl & 1) != 0 && depthFormat != RenderFormat::UNKNOWN;
+                desc.stencilEnabled = (depthControl & 1) != 0 && depthFormat != RenderFormat::UNKNOWN && depthFormat != RenderFormat::D32_FLOAT;
                 if (desc.stencilEnabled)
                 {
                     if (trace && getenv("LO_STENCIL_TRACE"))
@@ -9491,6 +9827,14 @@ void main()
             // version is unchanged (no entry added, removed or refreshed since).
             struct VertexLookup { uint64_t key = 0, published = 0, version = 0; geometry_prepare::VertexEntry* entry = nullptr; };
             std::array<VertexLookup, 256> vertexLookups{};
+            struct IndexLookup {
+                geometry_prepare::IndexKey key{};
+                uint64_t published = 0, version = 0;
+                geometry_prepare::IndexEntry* entry = nullptr;
+            };
+            std::array<IndexLookup, 256> indexLookups{};
+            std::string vfTraceScratch;
+            std::string fullCopyVerticesScratch;
 
             // Returns the arena offset of the swapped copy of a guest vertex buffer.
             uint64_t GetVertexBuffer(uint32_t address, uint32_t sizeDwords, uint32_t endian)
@@ -9545,9 +9889,8 @@ void main()
                 // the other half without Flush. DrawImpl wraps only when neither
                 // half can hold this copy.
                 const size_t needed = ((bytes + 16 + 15) & ~size_t(15));
-                const uint32_t otherSlot = (gpuSlot + 1) % kGpuSlots;
-                const uint32_t allocSlot = gpu::render_arena::VertexAllocSlot(
-                    gpuSlot, Gpu().arenaOffset, gpuSlots[otherSlot].arenaOffset, needed);
+                const uint64_t slotOffsets[kGpuSlots] = { gpuSlots[0].arenaOffset, gpuSlots[1].arenaOffset, gpuSlots[2].arenaOffset };
+                const uint32_t allocSlot = gpu::render_arena::VertexAllocSlotN(gpuSlot, slotOffsets, needed);
                 if (allocSlot == gpu::render_arena::kGpuSlots) {
                     if (changed) {
                         VertexStageTimer timer(vertexTiming.erase, vertexTimingEnabled, address, bytes);
@@ -9612,8 +9955,98 @@ void main()
                 DrawImpl(info);
             }
 
+            struct DrawPipelineRequest {
+                uint64_t vsHash, psHash;
+                const Shader* pixelShader;
+                uint32_t primitiveType, modeControl, depthControl, depthInfo;
+                bool colorWrites;
+                const HostTexture* color;
+                const HostTexture* depth;
+            };
+            struct PreparedDrawPipeline {
+                PipelineKey key{};
+                float layerDepthOffset = 0.0f;
+                draw_attachment::Selection attachments{};
+            };
+            // Reads current registers and records pipeline-preparation diagnostics.
+            // It neither submits commands nor changes the active GPU slot.
+            PreparedDrawPipeline PrepareDrawPipelineKey(const DrawPipelineRequest& request)
+            {
+                render_batch::CpuTimer<> pipelineLookupTimer(cpuTimingEnabled);
+                PreparedDrawPipeline result;
+                auto& key = result.key;
+                const auto* ps = request.pixelShader;
+                const auto* color = request.color;
+                const auto* depth = request.depth;
+                key.vs = request.vsHash;
+                key.ps = ps ? request.psHash : 0;
+                key.blend = Reg(REG_RB_BLENDCONTROL0);
+                key.depthControl = request.depthControl;
+                key.stencilRefMask = Reg(REG_RB_STENCILREFMASK) & 0xFFFFFF;
+                key.stencilRefMaskBack = Reg(REG_RB_STENCILREFMASK_BF) & 0xFFFFFF;
+                // LO_DEBUG_NODEPTH=1 (+ LO_DEBUG_VS=<hash>): depth test ALWAYS for the
+                // selected draws only, to tell "rejected by the depth test" from
+                // "never rasterised" without disturbing the rest of the frame.
+                {
+                    static const bool debugNoDepth = getenv("LO_DEBUG_NODEPTH") != nullptr;
+                    static const uint64_t debugVsForDepth = getenv("LO_DEBUG_VS") ? strtoull(getenv("LO_DEBUG_VS"), nullptr, 16) : 0;
+                    if (debugNoDepth && (!debugVsForDepth || key.vs == debugVsForDepth))
+                        key.depthControl = (key.depthControl & ~0x70u) | (7u << 4);
+                }
+                key.modeCull = Reg(REG_PA_SU_SC_MODE_CNTL) & 0x3807;
+                if (depth && (request.depthControl & 6) == 6)
+                {
+                    if (depthDrawFrame != frame) { depthDrawFrame = frame; depthDraws = 0; }
+                    ++depthDraws;
+                }
+                if (depth && (request.depthControl & 2))
+                {
+                    // The supported polygonal draws are triangles, fans, strips
+                    // and quads. Rectangle lists use the separate PARA enable.
+                    const bool polygonal = request.primitiveType == 4 || request.primitiveType == 5 ||
+                        request.primitiveType == 6 || request.primitiveType == 13;
+                    const auto bias = gpu::GetPolygonOffset(key.modeCull, polygonal,
+                        (request.depthInfo & (1u << 16)) != 0,
+                        RegF(0x2380), RegF(0x2381), RegF(0x2382), RegF(0x2383));
+                    // Same-binary A/B regression switch; normal rendering applies
+                    // guest bias without changing exposure or shadow materials.
+                    static const bool disableBias = getenv("LO_NO_POLYGON_OFFSET") != nullptr;
+                    if (!disableBias) {
+                        key.depthBias = bias.constant;
+                        key.slopeBias = std::bit_cast<uint32_t>(bias.slope);
+                        // Read-only lighting layers need the guest's absolute bias.
+                        // A D32 integer bias shrinks with the primitive's exponent:
+                        // at Map12's reversed depth ~0.012, 24 ULPs are only ~2e-8,
+                        // smaller than the base/light VS rounding difference. Keep
+                        // depth writers on their existing rasterizer bias path.
+                        static const bool legacyLayerBias = getenv("LO_LEGACY_LAYER_BIAS") != nullptr;
+                        if (!legacyLayerBias && request.modeControl == 4 && ps && !ps->info.writesDepth && !(request.depthControl & 4) &&
+                            (request.depthInfo & (1u << 16)) && bias.absolute != 0.0f) {
+                            result.layerDepthOffset = bias.absolute;
+                            key.depthBias = 0;
+                        }
+                    }
+                }
+                key.colorMask = request.colorWrites ? (Reg(REG_RB_COLOR_MASK) & 0xF) : 0;
+                key.prim = request.primitiveType;
+                result.attachments = draw_attachment::Select(key.colorMask, depth != nullptr,
+                    depth && color->width == depth->width && color->height == depth->height,
+                    draw_attachment::DepthOnly(key.colorMask, depth != nullptr) && draw_attachment::KeepColorForDepthOnly());
+                key.rtFormat = uint32_t(result.attachments.bindColor ? color->format : RenderFormat::UNKNOWN);
+                key.depthFormat = depth ? uint32_t(depth->format) : 0;
+                pipelineLookupTimer.AddTo(tPipelineLookup);
+                return result;
+            }
+
             void DrawImpl(const DrawInfo& info)
             {
+                // Read only when needed, once per draw. Constants and texture
+                // selection must see the same live postprocessing settings.
+                std::optional<settings::RendererDrawOptions> drawOptions;
+                auto options = [&]() -> const settings::RendererDrawOptions& {
+                    if (!drawOptions) drawOptions = settings::GetRendererDrawOptions();
+                    return *drawOptions;
+                };
                 struct FgUiDrawExit {
                     Renderer& renderer;
                     ~FgUiDrawExit() {
@@ -9647,8 +10080,8 @@ void main()
                 const bool samplerVersionsFull = Gpu().samplerVersions.size() >= kSamplerVersionsPerBatch;
                 const bool poolsFull = textureSetsFull || samplerVersionsFull;
                 const bool ringLow = Gpu().uploadOffset + kUploadHeadroom > kUploadRingSize;
-                const auto wrap = gpu::render_arena::EvaluateWrap(
-                    gpuSlot, Gpu().arenaOffset, gpuSlots[(gpuSlot + 1) % kGpuSlots].arenaOffset);
+                const uint64_t wrapOffsets[kGpuSlots] = { gpuSlots[0].arenaOffset, gpuSlots[1].arenaOffset, gpuSlots[2].arenaOffset };
+                const auto wrap = gpu::render_arena::EvaluateWrapN(gpuSlot, wrapOffsets);
                 const bool arenaLow = wrap.action == gpu::render_arena::WrapAction::FlushAndRecycleIncoming;
                 if (poolsFull || ringLow || arenaLow)
                 {
@@ -9665,8 +10098,12 @@ void main()
                     {
                         const uint32_t incoming = wrap.incomingSlot;
                         const auto fences = gpu::render_arena::WrapFenceWaits(wrap);
-                        if (fences.waitIncoming && !RecycleSlot(incoming)) return;
-                        if (fences.waitSubmitted && !RecycleSlot(gpu::render_arena::SubmittedSlotAfterFlush(incoming))) return;
+                        // With 3 GPU slots, any submitted slot may hold cached arena pointers into `incoming`.
+                        if (fences.waitSubmitted) {
+                            if (!WaitForGpu()) return;
+                        } else if (fences.waitIncoming && !RecycleSlot(incoming)) {
+                            return;
+                        }
                         if (wrap.resetIncoming)
                         {
                             ResetSlotArena(incoming);
@@ -9768,18 +10205,19 @@ void main()
                     if (fgUiCapture && fgUiCapture->Valid() && !fgUiCapture->finalRecorded && fgUiCapture->frame == frame &&
                         fgUiCapture->sourceAllocation == color->allocationSerial)
                         fgUiBindingExpected = true;
-                    Transition(*color, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
-                    if (depth)
-                        Transition(*depth, RenderTextureLayout::DEPTH_WRITE, RenderBarrierStage::GRAPHICS);
-
-                    // LO_CLEAR_RT=1: wipe every colour target the first time a frame
-                    // touches it. Targets normally survive across frames, so a
-                    // per-draw dump shows last frame's image until something covers
-                    // it - which makes it impossible to tell which draw of THIS
-                    // frame painted a given pixel.
-                    // LO_CLEAR_RT=magenta paints the wipe bright instead of black, so
-                    // anything the frame leaves untouched stands out in the final image.
                     static const char* clearTargets = getenv("LO_CLEAR_RT");
+                    const uint32_t effColorMask = colorWrites ? (Reg(REG_RB_COLOR_MASK) & 0xFu) : 0u;
+                    const bool matchExtent = depth && color->width == depth->width && color->height == depth->height;
+                    const bool willBindColor = draw_attachment::Select(effColorMask, depth != nullptr, matchExtent,
+                        draw_attachment::KeepColorForDepthOnly()).bindColor;
+                    if (r8DrawOpt && !willBindColor && !clearTargets) {
+                        if (depth)
+                            Transition(*depth, RenderTextureLayout::DEPTH_WRITE, RenderBarrierStage::GRAPHICS);
+                    } else if (depth) {
+                        TransitionBatch(*color, RenderTextureLayout::COLOR_WRITE, *depth, RenderTextureLayout::DEPTH_WRITE, RenderBarrierStage::GRAPHICS);
+                    } else {
+                        Transition(*color, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
+                    }
                     if (clearTargets && color->clearedFrame != frame)
                     {
                         if (fgUiBindingExpected && fgUiCapture) fgUiCapture->Reject("debug_clear_rt");
@@ -9798,69 +10236,14 @@ void main()
                     }
                 }
 
-                // Pipeline.
-                PipelineKey key{};
-                float layerDepthOffset = 0.0f;
-                {
-                    render_batch::CpuTimer<> pipelineLookupTimer(cpuTimingEnabled);
-                    key.vs = vsHash;
-                key.ps = ps ? psHash : 0;
-                key.blend = Reg(REG_RB_BLENDCONTROL0);
-                key.depthControl = depthControl;
-                key.stencilRefMask = Reg(REG_RB_STENCILREFMASK) & 0xFFFFFF;
-                key.stencilRefMaskBack = Reg(REG_RB_STENCILREFMASK_BF) & 0xFFFFFF;
-                // LO_DEBUG_NODEPTH=1 (+ LO_DEBUG_VS=<hash>): depth test ALWAYS for the
-                // selected draws only, to tell "rejected by the depth test" from
-                // "never rasterised" without disturbing the rest of the frame.
-                {
-                    static const bool debugNoDepth = getenv("LO_DEBUG_NODEPTH") != nullptr;
-                    static const uint64_t debugVsForDepth = getenv("LO_DEBUG_VS") ? strtoull(getenv("LO_DEBUG_VS"), nullptr, 16) : 0;
-                    if (debugNoDepth && (!debugVsForDepth || key.vs == debugVsForDepth))
-                        key.depthControl = (key.depthControl & ~0x70u) | (7u << 4);
-                }
-                key.modeCull = Reg(REG_PA_SU_SC_MODE_CNTL) & 0x3807;
-                if (depth && (depthControl & 6) == 6)
-                {
-                    if (depthDrawFrame != frame) { depthDrawFrame = frame; depthDraws = 0; }
-                    ++depthDraws;
-                }
-                if (depth && (depthControl & 2))
-                {
-                    // The supported polygonal draws are triangles, fans, strips
-                    // and quads. Rectangle lists use the separate PARA enable.
-                    const bool polygonal = info.primitiveType == 4 || info.primitiveType == 5 ||
-                        info.primitiveType == 6 || info.primitiveType == 13;
-                    const auto bias = gpu::GetPolygonOffset(key.modeCull, polygonal,
-                        (depthInfo & (1u << 16)) != 0,
-                        RegF(0x2380), RegF(0x2381), RegF(0x2382), RegF(0x2383));
-                    // Same-binary A/B regression switch; normal rendering applies
-                    // guest bias without changing exposure or shadow materials.
-                    static const bool disableBias = getenv("LO_NO_POLYGON_OFFSET") != nullptr;
-                    if (!disableBias) {
-                        key.depthBias = bias.constant;
-                        key.slopeBias = std::bit_cast<uint32_t>(bias.slope);
-                        // Read-only lighting layers need the guest's absolute bias.
-                        // A D32 integer bias shrinks with the primitive's exponent:
-                        // at Map12's reversed depth ~0.012, 24 ULPs are only ~2e-8,
-                        // smaller than the base/light VS rounding difference. Keep
-                        // depth writers on their existing rasterizer bias path.
-                        static const bool legacyLayerBias = getenv("LO_LEGACY_LAYER_BIAS") != nullptr;
-                        if (!legacyLayerBias && modeControl == 4 && ps && !ps->info.writesDepth && !(depthControl & 4) &&
-                            (depthInfo & (1u << 16)) && bias.absolute != 0.0f) {
-                            layerDepthOffset = bias.absolute;
-                            key.depthBias = 0;
-                        }
-                    }
-                }
-                key.colorMask = colorWrites ? (Reg(REG_RB_COLOR_MASK) & 0xF) : 0;
-                key.prim = info.primitiveType;
-                key.rtFormat = uint32_t(draw_attachment::DepthOnly(key.colorMask, depth != nullptr) &&
-                    !(depth && draw_attachment::KeepColorForDepthOnly() &&
-                      color->width == depth->width && color->height == depth->height)
-                    ? RenderFormat::UNKNOWN : color->format);
-                key.depthFormat = depth ? uint32_t(depth->format) : 0;
-                    pipelineLookupTimer.AddTo(tPipelineLookup);
-                }
+                // Prepare a single attachment decision for both PSO and framebuffer.
+                const auto preparedPipeline = PrepareDrawPipelineKey({
+                    .vsHash = vsHash, .psHash = psHash, .pixelShader = ps,
+                    .primitiveType = info.primitiveType, .modeControl = modeControl,
+                    .depthControl = depthControl, .depthInfo = depthInfo,
+                    .colorWrites = colorWrites, .color = color, .depth = depth});
+                PipelineKey key = preparedPipeline.key;
+                const float layerDepthOffset = preparedPipeline.layerDepthOffset;
                 RenderPipeline* pipeline = GetPipeline(key, vs, ps, color->format, depth ? depth->format : RenderFormat::UNKNOWN, true);
                 if (!pipeline)
                 {
@@ -9872,11 +10255,8 @@ void main()
                 // A draw with no color write mask rasterizes to its depth target.
                 // Its bound color attachment can legitimately use a different
                 // catalog mapping while the pixel shader still writes depth.
-                const bool depthOnlyRaster = draw_attachment::DepthOnly(key.colorMask, depth != nullptr);
+                const bool depthOnlyRaster = preparedPipeline.attachments.depthOnlyRaster;
                 HostTexture* rasterTarget = depthOnlyRaster ? depth : color;
-                // Same-size targets may keep the color attachment (see KeepColorForDepthOnly).
-                const bool depthOnlyKeepsColor = depthOnlyRaster && draw_attachment::KeepColorForDepthOnly() &&
-                    color->width == depth->width && color->height == depth->height;
 
                 // Constants.
                 render_batch::CpuTimer<> tConst0(cpuTimingEnabled);
@@ -9886,13 +10266,23 @@ void main()
                 // for either stage. Uploading fewer left the tail reading back
                 // as zero, which zeroed the light terms of every character
                 // material - they index c[253..255].
-                auto& vsConstants = drawConstants[0];
-                auto& psConstants = drawConstants[1];
+                uint32_t* vsConstants = turboCowConstants ? constantSnapshot[0].values : drawConstants[0];
+                uint32_t* psConstants = turboCowConstants ? constantSnapshot[1].values : drawConstants[1];
+                bool cowCopied[2]{ false, false };
+                auto ensureMutableConstants = [&](uint32_t bank) {
+                    if (turboCowConstants && !cowCopied[bank]) {
+                        std::memcpy(drawConstants[bank], constantSnapshot[bank].values, sizeof(drawConstants[bank]));
+                        if (bank == 0) vsConstants = drawConstants[0];
+                        else psConstants = drawConstants[1];
+                        cowCopied[bank] = true;
+                    }
+                };
                 uint64_t constantGeneration[2]{};
                 // Optional full comparison catches future paths outside the known
                 // zero-register MMIO fallback.
                 static const bool verifyConstants = getenv("LO_CONSTANT_SNAPSHOT_VERIFY") != nullptr;
-                for (uint32_t bank = 0; bank < 2; ++bank) {
+                const uint32_t constantBanks = (r8DrawOpt && !ps) ? 1u : 2u;
+                for (uint32_t bank = 0; bank < constantBanks; ++bank) {
                     auto& snapshot = constantSnapshot[bank];
                     // A direct guest MMIO store reaches draws only across a sync
                     // point, so the zero-register fallback is read once per period.
@@ -9916,8 +10306,19 @@ void main()
                             changedBlocks = ~0ull;
                         }
                     }
-                    RestoreDrawConstantBlocks(drawConstants[bank], snapshot, changedBlocks | drawConstantOverrides[bank]);
-                    drawConstantOverrides[bank] = 0;
+                    if (turboCowConstants) {
+                        drawConstantsModified[bank] = false;
+                    } else if (drawConstantsModified[bank]) {
+                        std::memcpy(drawConstants[bank], snapshot.values, sizeof(drawConstants[bank]));
+                        drawConstantsModified[bank] = false;
+                    } else {
+                        // An unmodified copy equals the snapshot outside the changed blocks.
+                        constexpr size_t kBlock = ConstantBankSnapshot::kBlockWords;
+                        for (uint64_t blocks = changedBlocks; blocks; blocks &= blocks - 1) {
+                            const size_t first = size_t(std::countr_zero(blocks)) * kBlock;
+                            std::memcpy(drawConstants[bank] + first, snapshot.values + first, kBlock * sizeof(uint32_t));
+                        }
+                    }
                     constantGeneration[bank] = constantSnapshotVersion[bank];
                 }
                 // Player DoF/bloom settings edit the tone-map draw's constant copy.
@@ -9927,7 +10328,8 @@ void main()
                 // c7.x gates the additive bloom. The FSR alpha replay reads the
                 // same copy; the next draw restores it from the snapshot.
                 if (key.ps == color_qualification::kTonemapPS) {
-                    const auto post = settings::GetConfig();
+                    const auto& post = options();
+                    if (post.depthOfFieldPercent < 100 || !post.bloom) ensureMutableConstants(1);
                     if (post.depthOfFieldPercent < 100) {
                         const float scale = float(post.depthOfFieldPercent) / 100.0f;
                         for (const unsigned component : {0u, 1u})
@@ -9935,8 +10337,7 @@ void main()
                                 std::bit_cast<float>(psConstants[5 * 4 + component]) * scale);
                     }
                     if (!post.bloom) psConstants[7 * 4] = 0;
-                    if (post.depthOfFieldPercent < 100 || !post.bloom)
-                        drawConstantOverrides[1] |= ConstantVectorBlock(5) | ConstantVectorBlock(7);
+                    if (post.depthOfFieldPercent < 100 || !post.bloom) drawConstantsModified[1] = true;
                 }
                 // Diagnostic selection uses only GPU draw constants, not the CPU
                 // presented-swap counter. Shader/layout recognition is deliberately
@@ -10319,6 +10720,10 @@ void main()
                 // Without jitter the result is only the draw's slot, already in
                 // temporalSlot (same shader pair and screen-sample flag).
                 const bool jitterEnabled = temporalActive && temporalJitter && !diagnosticMaterialBypass;
+                if (jitterEnabled) {
+                    ensureMutableConstants(0);
+                    if (ps) ensureMutableConstants(1);
+                }
                 const auto drawJitter = !jitterEnabled ? temporal::DrawJitter{temporalSlot} :
                     temporal::ApplyDrawJitter(key.vs, key.ps, frame,
                     jitterEnabled, temporalViewport, jitterAnchor,
@@ -10330,9 +10735,8 @@ void main()
                     constantScreenSample);
                 // Jitter writes the draw's constant copy; the next draw restores it.
                 if (drawJitter.applied) {
-                    // Four consecutive VP rows can cross one block boundary.
-                    drawConstantOverrides[0] |= ConstantVectorBlock(drawJitter.slot) | ConstantVectorBlock(drawJitter.slot + 3);
-                    if (drawJitter.shadowCompensated) drawConstantOverrides[1] |= ConstantVectorBlock(4);
+                    drawConstantsModified[0] = true;
+                    if (drawJitter.shadowCompensated) drawConstantsModified[1] = true;
                 }
                 if (temporalActive && drawJitter.applied) {
                     if (!actualRasterJitterCaptured) {
@@ -10440,14 +10844,14 @@ void main()
                 // Descriptor sets: vertex fetch buffers + samplers, textures.
                 RenderDescriptorSet* set0 = staticSet0.get();
                 TextureSetCache::Key textureBindings[3];
+                textureBindings[0].fill(dummyTexture2D.texture.get());
+                textureBindings[1].fill(dummyTexture3D.texture.get());
+                textureBindings[2].fill(dummyTextureCube.texture.get());
                 uint32_t activeTextureSlots[3] = {};
                 // Fetch slots whose texture is a resolve with RB_COPY_DEST_SWAP: Vulkan
                 // binds the texture's R/B-swapped view there (every bank, like the
                 // shared texture-info word the swap used to live in).
                 uint32_t textureSwapSlots = 0;
-                textureBindings[0].fill(dummyTexture2D.texture.get());
-                textureBindings[1].fill(dummyTexture3D.texture.get());
-                textureBindings[2].fill(dummyTextureCube.texture.get());
                 render_batch::CpuTimer<> tVertex0(cpuTimingEnabled);
                 bool slot95Bound = false;
                 uint64_t slot95ArenaOffset = UINT64_MAX;
@@ -10455,7 +10859,8 @@ void main()
                 const uint32_t vfTraceFrame = TraceFrame();
                 static const uint32_t vfTraceCount = getenv("LO_DRAW_TRACE_COUNT") ? strtoul(getenv("LO_DRAW_TRACE_COUNT"), nullptr, 10) : 1;
                 const bool vfTrace = vfTraceFrame && frame >= vfTraceFrame && frame < vfTraceFrame + vfTraceCount;
-                std::string vfTraceLine;
+                auto& vfTraceLine = vfTraceScratch;
+                if (vfTrace) vfTraceLine.clear();
                 // Only the slots the shader reads, in ascending order.
                 for (uint32_t word = 0; word < 2; ++word)
                 for (uint64_t pending = vs->info.vertexFetchSlotMask[word]; pending; pending &= pending - 1)
@@ -10519,7 +10924,10 @@ void main()
                 // This shader fetches float4 positions from slot 95 with 32-byte stride.
                 // Restrict to two triangles forming a rectangle; viewport size alone
                 // cannot justify treating an arbitrary fullscreen-looking draw as a copy.
-                uint32_t fullCopyReason=0;std::string fullCopyVertices;float fullCopyBounds[4]{};
+                uint32_t fullCopyReason=0;
+                auto& fullCopyVertices = fullCopyVerticesScratch;
+                if (!fullCopyVertices.empty()) fullCopyVertices.clear();
+                float fullCopyBounds[4]{};
                 bool fullSceneCopy = false;
                 uint32_t alphaQuad = 0; // SdrLossTrace::quad for a later tone-map loss.
                 {
@@ -10548,13 +10956,15 @@ void main()
                         v=GpuSwap(v,info.indexEndian);if(!info.index32)v&=0xffff;
                         int64_t index=int64_t(v)+int32_t(Reg(REG_VGT_INDX_OFFSET));if(index<0||uint64_t(index)*8+4>words)return reject(5);
                         float pos[4];for(unsigned k=0;k<4;++k){uint32_t raw;memcpy(&raw,Phys(d0&~3u)+index*32+k*4,4);raw=GpuSwap(raw,d1&3);memcpy(pos+k,&raw,4);}
-                        fullCopyVertices+=fmt::format(" i{}={} pos=({:g},{:g},{:g},{:g})",i,index,pos[0],pos[1],pos[2],pos[3]);
+                        static const bool traceFullCopyVerts = getenv("LO_SCENE_AA_LOG_START_FRAME") != nullptr;
+                        if (traceFullCopyVerts) fullCopyVertices+=fmt::format(" i{}={} pos=({:g},{:g},{:g},{:g})",i,index,pos[0],pos[1],pos[2],pos[3]);
                         if(!std::isfinite(pos[0])||!std::isfinite(pos[1])||pos[3]!=1)return reject(6);
                         xy[i][0]=(pos[0]*shared.ndcScale[0]+shared.ndcOffset[0]+shared.halfPixel[0]+1)*viewport.width*.5f;
                         xy[i][1]=(1-pos[1]*shared.ndcScale[1]-shared.ndcOffset[1]-shared.halfPixel[1])*viewport.height*.5f;
                         xmin=std::min(xmin,xy[i][0]);xmax=std::max(xmax,xy[i][0]);ymin=std::min(ymin,xy[i][1]);ymax=std::max(ymax,xy[i][1]);
                     }
-                    fullCopyVertices+=fmt::format(" bounds=({:.9g},{:.9g},{:.9g},{:.9g})",xmin,ymin,xmax,ymax);
+                    static const bool traceFullCopyBounds = getenv("LO_SCENE_AA_LOG_START_FRAME") != nullptr;
+                    if (traceFullCopyBounds) fullCopyVertices+=fmt::format(" bounds=({:.9g},{:.9g},{:.9g},{:.9g})",xmin,ymin,xmax,ymax);
                     if(xmin>.5f||ymin>.5f||xmax<viewport.width-.5f||ymax<viewport.height-.5f)return reject(7);
                     unsigned masks[2]={};for(unsigned i=0;i<6;++i){
                         bool right=std::abs(xy[i][0]-xmax)<.001f,bottom=std::abs(xy[i][1]-ymax)<.001f;
@@ -10562,7 +10972,7 @@ void main()
                         if(!bottom&&std::abs(xy[i][1]-ymin)>=.001f)return reject(9);
                         masks[i/3]|=1u<<((right?1:0)+(bottom?2:0));
                     }
-                    fullCopyVertices+=fmt::format(" bounds=({:g},{:g},{:g},{:g}) masks={}/{}",xmin,ymin,xmax,ymax,masks[0],masks[1]);
+                    if (traceFullCopyBounds) fullCopyVertices+=fmt::format(" bounds=({:g},{:g},{:g},{:g}) masks={}/{}",xmin,ymin,xmax,ymax,masks[0],masks[1]);
                     fullCopyBounds[0]=xmin;fullCopyBounds[1]=ymin;fullCopyBounds[2]=xmax;fullCopyBounds[3]=ymax;
                     unsigned common=masks[0]&masks[1];fullCopyReason=10;return std::popcount(masks[0])==3&&std::popcount(masks[1])==3&&
                         (masks[0]|masks[1])==15&&(common==9||common==6);
@@ -10571,7 +10981,7 @@ void main()
                     // previous scene, alpha c0.x) is skipped while partly
                     // transparent, so the new scene appears at once.
                     if (key.ps == 0x2ef725fa9031545bull && std::bit_cast<float>(psConstants[0]) < 0.999f &&
-                        !settings::GetConfig().sceneFades) {
+                        !options().sceneFades) {
                         if (fullScreenQuad(key.ps, RenderBlend::SRC_ALPHA, RenderBlend::INV_SRC_ALPHA, 0)) {
                             // One line per crossfade: its first skipped frame.
                             static uint64_t lastSkippedFade = 0;
@@ -10672,7 +11082,7 @@ void main()
                         // address last held, so the zeroed terms stay zero.
                         bool unusedPostBlur = false;
                         if (s == ps && key.ps == color_qualification::kTonemapPS && (slot == 2 || slot == 3)) {
-                            const auto post = settings::GetConfig();
+                            const auto& post = options();
                             unusedPostBlur = slot == 2 ? post_blur::SkipDepthOfField(post) : post_blur::SkipBloom(post);
                         }
                         HostTexture* tex = !unusedPostBlur && (fetch[0] & 3) == 2 ? GetTexture(fetch, dimension,
@@ -10885,8 +11295,7 @@ void main()
                                     for (uint32_t i=0;i<16;++i) vp[i]=std::bit_cast<float>(temporalScene.Anchor().vpBits[i]);
                                     auto camera = temporal::Camera::Create(vp,temporalScene.Anchor().viewport);
                                     if (camera) {
-                                        Transition(*tex,RenderTextureLayout::SHADER_READ,RenderBarrierStage::GRAPHICS);
-                                        Transition(*sourceDepth->tex,RenderTextureLayout::SHADER_READ,RenderBarrierStage::GRAPHICS);
+                                        TransitionBatch(*tex,RenderTextureLayout::SHADER_READ,*sourceDepth->tex,RenderTextureLayout::SHADER_READ,RenderBarrierStage::GRAPHICS);
                                         ao::Inputs inputs;
                                         inputs.color=tex->texture.get();inputs.depth=sourceDepth->tex->texture.get();
                                         inputs.camera=&*camera;inputs.width=tex->width;inputs.height=tex->height;
@@ -11433,18 +11842,19 @@ void main()
                 RenderDescriptorSet *set1, *set2, *set3;
                 {
                     ScopedTimer timer{ tSets, cpuTimingEnabled };
-                    set1 = AcquireTextureSet(1, textureBindings[0], activeTextureSlots[0], textureSwapSlots);
-                    set2 = AcquireTextureSet(2, textureBindings[1], activeTextureSlots[1], textureSwapSlots);
-                    set3 = AcquireTextureSet(3, textureBindings[2], activeTextureSlots[2], textureSwapSlots);
+                    set1 = activeTextureSlots[0] ? AcquireTextureSet(1, textureBindings[0], activeTextureSlots[0], textureSwapSlots) : staticDummySets[0].get();
+                    set2 = activeTextureSlots[1] ? AcquireTextureSet(2, textureBindings[1], activeTextureSlots[1], textureSwapSlots) : staticDummySets[1].get();
+                    set3 = activeTextureSlots[2] ? AcquireTextureSet(3, textureBindings[2], activeTextureSlots[2], textureSwapSlots) : staticDummySets[2].get();
                 }
                 const uint64_t drawUploadGeneration = Gpu().uploadGeneration;
                 tBind0.AddTo(tBind);
                 render_batch::CpuTimer<> tIndex0(cpuTimingEnabled);
 
-                uint64_t vsOffset = UploadUnchanged(0, vsConstants, sizeof(vsConstants),
-                    drawConstantOverrides[0] ? 0 : constantGeneration[0]);
-                uint64_t psOffset = UploadUnchanged(1, psConstants, sizeof(psConstants),
-                    drawConstantOverrides[1] ? 0 : constantGeneration[1]);
+                uint64_t vsOffset = UploadUnchanged(0, vsConstants, sizeof(drawConstants[0]),
+                    drawConstantsModified[0] ? 0 : constantGeneration[0]);
+                uint64_t psOffset = (r8DrawOpt && !ps) ? vsOffset
+                    : UploadUnchanged(1, psConstants, sizeof(drawConstants[1]),
+                        drawConstantsModified[1] ? 0 : constantGeneration[1]);
                 uint64_t sharedOffset = UploadUnchanged(2, &shared, sizeof(shared));
                 if (vsOffset == UINT64_MAX || psOffset == UINT64_MAX || sharedOffset == UINT64_MAX)
                 {
@@ -11479,18 +11889,53 @@ void main()
                     {
                         indexKey = { info.indexBase, indexSrcCount, info.primitiveType,
                             uint8_t(info.index32 ? 1 : 0), uint8_t(info.indexEndian & 3) };
-                        auto it = indexCache.find(indexKey);
-                        if (it != indexCache.end() && geometry_prepare::Unchanged(it->second.stamp, info.indexBase, indexSrcBytes))
+                        if (turboIndexL1)
                         {
-                            cachedIndexEntry = &it->second;
-                            it->second.lastFrame = frame;
-                            if (cpuTimingEnabled) ++indexCacheHits;
-                            useIndices = true;
-                            indexCached = true;
+                            const uint64_t idxPublished = gpu::guest_writes::Published();
+                            const uint64_t idxVersion = indexCache.Version();
+                            const uint64_t idxHash = geometry_prepare::IndexKeyHash{}(indexKey);
+                            auto& idxLookup = indexLookups[(idxHash ^ (idxHash >> 32)) & 255u];
+                            if (idxLookup.entry && idxLookup.key == indexKey &&
+                                idxLookup.published == idxPublished && idxLookup.version == idxVersion)
+                            {
+                                cachedIndexEntry = idxLookup.entry;
+                                cachedIndexEntry->lastFrame = frame;
+                                if (cpuTimingEnabled) ++indexCacheHits;
+                                useIndices = true;
+                                indexCached = true;
+                            }
+                            else if (auto it = indexCache.find(indexKey); it != indexCache.end() && geometry_prepare::Unchanged(it->second.stamp, info.indexBase, indexSrcBytes))
+                            {
+                                cachedIndexEntry = &it->second;
+                                it->second.lastFrame = frame;
+                                idxLookup = { indexKey, idxPublished, idxVersion, cachedIndexEntry };
+                                if (cpuTimingEnabled) ++indexCacheHits;
+                                useIndices = true;
+                                indexCached = true;
+                            }
+                            else if (it != indexCache.end())
+                            {
+                                ++sourceRetakes;
+                            }
                         }
                         else
                         {
-                            if (it != indexCache.end()) ++sourceRetakes;
+                            auto it = indexCache.find(indexKey);
+                            if (it != indexCache.end() && geometry_prepare::Unchanged(it->second.stamp, info.indexBase, indexSrcBytes))
+                            {
+                                cachedIndexEntry = &it->second;
+                                it->second.lastFrame = frame;
+                                if (cpuTimingEnabled) ++indexCacheHits;
+                                useIndices = true;
+                                indexCached = true;
+                            }
+                            else if (it != indexCache.end())
+                            {
+                                ++sourceRetakes;
+                            }
+                        }
+                        if (!indexCached)
+                        {
                             // Convert below, then replace the cached result.
                             indexStamp = geometry_prepare::TakeStamp(info.indexBase, indexSrcBytes);
                             converted.resize(indexSrcCount);
@@ -11583,9 +12028,8 @@ void main()
                     if (!inArena()) {
                         const size_t bytes = indices.size() * 4;
                         const size_t needed = (bytes + 15) & ~size_t(15);
-                        const uint32_t otherSlot = (gpuSlot + 1) % kGpuSlots;
-                        const uint32_t allocSlot = gpu::render_arena::VertexAllocSlot(
-                            gpuSlot, Gpu().arenaOffset, gpuSlots[otherSlot].arenaOffset, needed);
+                        const uint64_t slotOffsets[kGpuSlots] = { gpuSlots[0].arenaOffset, gpuSlots[1].arenaOffset, gpuSlots[2].arenaOffset };
+                        const uint32_t allocSlot = gpu::render_arena::VertexAllocSlotN(gpuSlot, slotOffsets, needed);
                         if (allocSlot != gpu::render_arena::kGpuSlots) {
                             uint64_t& local = gpuSlots[allocSlot].arenaOffset;
                             entry.arenaOffset = gpu::render_arena::SlotBase(allocSlot) + local;
@@ -11717,7 +12161,7 @@ void main()
                 // (04533/04534); reducing the depth draw's viewport would hide it.
                 recordProbe.Enter(record_timing::Phase::Framebuffer);
                 if (auto* sample = recordProbe.Sample()) { sample->width = rasterTarget->width; sample->height = rasterTarget->height; }
-                RenderFramebuffer* framebuffer = BindTargets(depthOnlyRaster && !depthOnlyKeepsColor ? nullptr : color, depth);
+                RenderFramebuffer* framebuffer = BindTargets(preparedPipeline.attachments.bindColor ? color : nullptr, depth);
                 commandList->setViewports(&rasterViewport, 1);
                 commandList->setScissors(&scissor, 1);
                 recordProbe.Enter(record_timing::Phase::Trace);
@@ -11852,7 +12296,7 @@ void main()
                 commandList->setGraphicsPipelineLayout(pipelineLayout.get());
                 recordProbe.Enter(record_timing::Phase::Sets);
                 if (vulkan) {
-                    const uint64_t base = uploadRing->getDeviceAddress();
+                    const uint64_t base = uploadDeviceAddress;
                     constantAddresses[0] = base + vsOffset;
                     constantAddresses[1] = base + sharedOffset;
                     constantAddresses[2] = base + psOffset;
@@ -12107,9 +12551,11 @@ void main()
                                     sceneTaaSdrOutput && textureBindings[0][0]==sceneTaaSdrOutput && sceneTaaHdrFrame==frame ? sceneTaaHdrOutput :
                                     sceneAo.hdrColor && sceneAoSource==source->tex->texture.get() ? sceneAo.hdrColor : source->hdrTex->texture.get();
                                 if (hdrCopySource==source->hdrTex->texture.get())
-                                    Transition(*source->hdrTex, RenderTextureLayout::COPY_SOURCE, RenderBarrierStage::COPY);
-                                else commandList->barriers(RenderBarrierStage::COPY,RenderTextureBarrier(hdrCopySource,RenderTextureLayout::COPY_SOURCE));
-                                Transition(*color->hdrSidecar, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                                    TransitionBatch(*source->hdrTex, RenderTextureLayout::COPY_SOURCE, *color->hdrSidecar, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                                else {
+                                    commandList->barriers(RenderBarrierStage::COPY,RenderTextureBarrier(hdrCopySource,RenderTextureLayout::COPY_SOURCE));
+                                    Transition(*color->hdrSidecar, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                                }
                                 RenderBox box{0, 0, int32_t(copyWidth), int32_t(copyHeight), 0, 1};
                                 commandList->copyTextureRegion(
                                     RenderTextureCopyLocation::Subresource(color->hdrSidecar->texture.get()),
@@ -12120,7 +12566,7 @@ void main()
                                 color->hdrValidWidth = copyWidth;
                                 color->hdrValidHeight = copyHeight;
                                 forwarded = true;
-                                commandList->setFramebuffer(framebuffer);
+                                SetFramebuffer(framebuffer);
                                 commandList->setViewports(&rasterViewport, 1);
                                 commandList->setScissors(&scissor, 1);
                                 commandList->setPipeline(pipeline);
@@ -12252,7 +12698,7 @@ void main()
                                     color->hdrValidHeight = uint32_t(rasterViewport.height);
                                 }
                                 // Later renderer paths expect the guest's target and pipeline.
-                                commandList->setFramebuffer(framebuffer);
+                                SetFramebuffer(framebuffer);
                                 commandList->setViewports(&rasterViewport, 1);
                                 commandList->setScissors(&scissor, 1);
                                 commandList->setPipeline(pipeline);
@@ -12321,7 +12767,7 @@ void main()
                                 for (size_t side = 0; side < 2; ++side) {
                                     commandList->barriers(RenderBarrierStage::GRAPHICS,
                                         RenderTextureBarrier(capture->images[side + 1].get(), RenderTextureLayout::COLOR_WRITE));
-                                    commandList->setFramebuffer(capture->framebuffers[side].get());
+                                    SetFramebuffer(capture->framebuffers[side].get());
                                     commandList->setViewports(&rasterViewport, 1);
                                     commandList->setScissors(&scissor, 1);
                                     commandList->setPipeline(replay);
@@ -12335,7 +12781,7 @@ void main()
                                 // The following renderer paths rely on the guest state.
                                 commandList->barriers(RenderBarrierStage::GRAPHICS,
                                     RenderTextureBarrier(color->texture.get(), RenderTextureLayout::COLOR_WRITE));
-                                commandList->setFramebuffer(framebuffer);
+                                SetFramebuffer(framebuffer);
                                 commandList->setViewports(&rasterViewport, 1);
                                 commandList->setScissors(&scissor, 1);
                                 commandList->setGraphicsPipelineLayout(pipelineLayout.get());
@@ -12433,7 +12879,7 @@ void main()
                             }
                             // The original guest bindings are still needed by
                             // later draws and scene-copy promotion in this list.
-                            commandList->setFramebuffer(framebuffer);
+                            SetFramebuffer(framebuffer);
                             commandList->setViewports(&rasterViewport, 1);
                             commandList->setScissors(&scissor, 1);
                             commandList->setGraphicsPipelineLayout(pipelineLayout.get());
@@ -12864,7 +13310,7 @@ void main()
                                     ",\"published\":{}", alphaPostprocessRecorded ? "true" : "false");
                             }
                             else alphaPostprocessReason = "mask_draw_failed";
-                            commandList->setFramebuffer(framebuffer);
+                            SetFramebuffer(framebuffer);
                             commandList->setViewports(&rasterViewport, 1);
                             commandList->setScissors(&scissor, 1);
                             commandList->setGraphicsPipelineLayout(pipelineLayout.get());
@@ -13114,7 +13560,7 @@ void main()
                         recordProbe.Enter(record_timing::Phase::MvPrepare);
                         // Restore the guest binding contract after BeginScene framebuffer/layout changes.
                         const auto restoreDrawBindings = [&] {
-                            commandList->setFramebuffer(framebuffer); commandList->setViewports(&rasterViewport, 1);
+                            SetFramebuffer(framebuffer); commandList->setViewports(&rasterViewport, 1);
                             commandList->setScissors(&scissor, 1); commandList->setGraphicsPipelineLayout(pipelineLayout.get());
                             commandList->setPipeline(pipeline);
                             if (vulkan) BindDrawConstants();
@@ -13219,7 +13665,7 @@ void main()
                         {
                             std::ofstream(path, std::ios::binary).write(static_cast<const char*>(data), size);
                         };
-                        save(prefix + ".constants.bin", vsConstants, sizeof(vsConstants));
+                        save(prefix + ".constants.bin", vsConstants, sizeof(drawConstants[0]));
                         save(prefix + ".shared.bin", &shared, sizeof(shared));
                         save(prefix + ".indices.bin", indices.data(), indices.size() * sizeof(uint32_t));
                         std::ofstream meta(prefix + ".txt");
@@ -13582,7 +14028,7 @@ void main()
                         }
                         // Re-bind the fill's own framebuffer for the draw that follows
                         // (QueueClear may have run a full queue on another one).
-                        commandList->setFramebuffer(framebuffer);
+                        SetFramebuffer(framebuffer);
                     }
 
                     auto& others = clearViewScratch;
@@ -13630,9 +14076,10 @@ void main()
                         HostTexture* otherDepth = depth ? GetRenderTarget(depthInfo & 0xFFF, (depthInfo >> 16) & 1, k.pitch, target->guestHeight, true) : nullptr;
                         if (otherDepth && (otherDepth->width != target->width || otherDepth->height != target->height))
                             continue;
-                        Transition(*target, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
                         if (otherDepth)
-                            Transition(*otherDepth, RenderTextureLayout::DEPTH_WRITE, RenderBarrierStage::GRAPHICS);
+                            TransitionBatch(*target, RenderTextureLayout::COLOR_WRITE, *otherDepth, RenderTextureLayout::DEPTH_WRITE, RenderBarrierStage::GRAPHICS);
+                        else
+                            Transition(*target, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
                         BindTargets(target, otherDepth);
                         // Viewport such that the rectangle's NDC bounds land on the full texture.
                         const float vpW = 2.0f * float(target->width) / (nx1 - nx0);
@@ -14160,8 +14607,7 @@ void main()
                         return false;
                     }
                 } else {
-                    Transition(depth, RenderTextureLayout::COPY_SOURCE, RenderBarrierStage::COPY);
-                    Transition(*rs.tex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                    TransitionBatch(depth, RenderTextureLayout::COPY_SOURCE, *rs.tex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
                     RenderBox box{ int32_t(x0), int32_t(y0), int32_t(x0 + w), int32_t(y0 + h), 0, 1 };
                     commandList->copyTextureRegion(RenderTextureCopyLocation::Subresource(rs.tex->texture.get()),
                         RenderTextureCopyLocation::Subresource(depth.texture.get(), 0), x0, y0, 0, &box);
@@ -14242,7 +14688,7 @@ void main()
                     // Initialize only on allocation, preserving later partial
                     // resolves and their untouched destination pixels.
                     Transition(*rs.tex, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
-                    BindTargets(rs.tex.get(), nullptr);
+                    BindTargets(rs.tex.get(), nullptr, plume::pass_profile::FramebufferSite::Resolve);
                     commandList->clearColor(0, RenderColor(0, 0, 0, 0));
                     static uint32_t created = 0;
                     if (created++ < 16)
@@ -14260,22 +14706,15 @@ void main()
                 const char* resolveOperation = rs.tex->format == color.format ? "copy" : "blit";
                 if (rs.tex->format == color.format)
                 {
+                    TransitionBatch(color, RenderTextureLayout::COPY_SOURCE, *rs.tex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
                     const resolve_copy::Copy copy{color.allocationSerial, rs.tex->allocationSerial,
                         color.width, color.height, texW, texH, uint32_t(color.format), x0, y0, w, h};
-                    // A reused copy has no transfer access to synchronize. Keep
-                    // the destination readable instead of making a COPY_DEST ->
-                    // SHADER_READ round trip. Pending clears must still execute
-                    // through Transition before deciding that pixels are reusable.
-                    if (resolveCopyReuse && color.pendingClear.Empty() && rs.tex->pendingClear.Empty() &&
-                        consecutiveResolveCopies.CanReuse(copy)) {
-                        MarkFgWritable(*rs.tex, "writable_transition");
+                    if (resolveCopyReuse && consecutiveResolveCopies.CanReuse(copy)) {
                         ++resolveCopiesSkipped;
                         resolveOperation = "copy_reused";
                     }
                     else
                     {
-                        Transition(color, RenderTextureLayout::COPY_SOURCE, RenderBarrierStage::COPY);
-                        Transition(*rs.tex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
                         RenderBox box{ int32_t(x0), int32_t(y0), int32_t(x0 + w), int32_t(y0 + h), 0, 1 };
                         commandList->copyTextureRegion(RenderTextureCopyLocation::Subresource(rs.tex->texture.get()),
                             RenderTextureCopyLocation::Subresource(color.texture.get()), x0, y0, 0, &box);
@@ -14360,8 +14799,7 @@ void main()
                         if (target->texture) rs.hdrTex = std::move(target);
                     }
                     if (rs.hdrTex && rs.hdrTex->texture) {
-                        Transition(*color.hdrSidecar, RenderTextureLayout::COPY_SOURCE, RenderBarrierStage::COPY);
-                        Transition(*rs.hdrTex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
+                        TransitionBatch(*color.hdrSidecar, RenderTextureLayout::COPY_SOURCE, *rs.hdrTex, RenderTextureLayout::COPY_DEST, RenderBarrierStage::COPY);
                         RenderBox box{0, 0, int32_t(texW), int32_t(texH), 0, 1};
                         commandList->copyTextureRegion(
                             RenderTextureCopyLocation::Subresource(rs.hdrTex->texture.get()),
@@ -14674,7 +15112,7 @@ void main()
 
                 consecutiveResolveCopies.Invalidate();
                 Transition(*color, RenderTextureLayout::COLOR_WRITE, RenderBarrierStage::GRAPHICS);
-                BindTargets(color, nullptr);
+                BindTargets(color, nullptr, plume::pass_profile::FramebufferSite::Present);
                 commandList->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f), bars.data(), count);
                 color->hdrValid = false;
 #if defined(LO_GPU_PLUME)
@@ -14820,7 +15258,7 @@ void main()
                 RenderDescriptorSet* set1 = AcquireSet(1);
                 set1->setTexture(0, slot.movieLuma->texture.get(), RenderTextureLayout::SHADER_READ);
                 set1->setTexture(1, slot.movieChroma->texture.get(), RenderTextureLayout::SHADER_READ);
-                BindTargets(color, nullptr);
+                BindTargets(color, nullptr, plume::pass_profile::FramebufferSite::Present);
                 const RenderViewport viewport(left, top, right - left, bottom - top);
                 commandList->setViewports(&viewport, 1);
                 commandList->setScissors(&scissor, 1);
@@ -14853,6 +15291,13 @@ void main()
         {
             std::lock_guard lock(g_exitFlushMutex);
             if (g_renderer) g_renderer->FlushCachesForExit();
+#if defined(LO_RENDERER_PGO_GENERATE)
+            // The game's normal shutdown uses _Exit, bypassing LLVM's atexit
+            // writer. This existing once-only exit callback survives Renderer deletion.
+            const int result = __llvm_profile_write_file();
+            if (result) LOG_WARNING("renderer PGO: profile write failed ({})", result);
+            else LOG_NOTICE("renderer PGO: gameplay profile written");
+#endif
         }
     }
 
@@ -15275,7 +15720,7 @@ void main()
     {
         if (g_renderer)
         {
-            static const bool stats = getenv("LO_GPU_STATS") != nullptr;
+            static constexpr bool stats = false;
             static auto lastFrame = std::chrono::steady_clock::now();
             if (!g_renderer->Flush()) return;
             g_renderer->PublishDlssFrameOutcome();
@@ -15381,15 +15826,15 @@ void main()
                     c1.mmioBlockChecks = c1.mmioBlockDiffs = c1.mmioWordChanges = 0;
                 }
                 if (r.nativeVulkan) {
-                    // Graphics pipeline rebinds plume skipped inside a render pass (renderer lists).
-                    static uint64_t skippedBefore = 0;
-                    uint64_t skipped = 0;
-                    for (const auto& slot : r.gpuSlots)
-                        for (const auto* list : {slot.list.get(), slot.srIsolated.get(), slot.srContinuation.get()})
-                            if (list) skipped += static_cast<const plume::VulkanCommandList*>(list)->skippedPipelineBinds;
-                    LOG_INFO("render binds frame={} pipeline_binds_skipped={}", r.frame, skipped >= skippedBefore ? skipped - skippedBefore : skipped);
-                    skippedBefore = skipped;
+                    if (r.vulkanPassProfileRequested && r.frame >= r.passProfileNextFrame)
+                        r.ReportVulkanPassProfile();
+                    r.ReportVulkanCommandCounters();
                 }
+                LOG_INFO("render attachments frame={} binds={} last_hits={} hot_hits={} map_lookups={} clear_ops={} rects_input={} rects_copied={}",
+                    r.frame, r.attachmentBinds, r.attachmentLastHits, r.attachmentHotHits, r.attachmentMapLookups,
+                    r.attachmentClearOps, r.attachmentRectsInput, r.attachmentRectsCopied);
+                r.attachmentBinds = r.attachmentLastHits = r.attachmentHotHits = r.attachmentMapLookups = 0;
+                r.attachmentClearOps = r.attachmentRectsInput = r.attachmentRectsCopied = 0;
                 const render_timing::CpuSegments cpu{r.drawsThisFrame, r.nShader, r.nPipeline, r.nTexture, r.nResolve,
                     r.tDraw, r.tConst, r.tSets, r.tVertex, r.tBind, r.tIndex, r.tRecord,
                     r.tShader, r.tPipeline, r.tTexture, r.tResolve, r.tFlush,
@@ -15679,6 +16124,7 @@ void main()
         {
         case RenderFormat::R8G8B8A8_UNORM: bpp = 4; break;
         case RenderFormat::R16G16B16A16_FLOAT: bpp = 8; break;
+        case RenderFormat::D32_FLOAT:
         case RenderFormat::D32_FLOAT_S8_UINT: bpp = 4; copyFormat = RenderFormat::R32_FLOAT; break; // depth plane only
         case RenderFormat::R32_FLOAT: bpp = 4; break;
         default: return false;
@@ -15701,7 +16147,7 @@ void main()
             const uint8_t* row = src + size_t(y) * rowPitch;
             for (uint32_t x = 0; x < width; x++)
             {
-                if (tex.format == RenderFormat::D32_FLOAT_S8_UINT || tex.format == RenderFormat::R32_FLOAT)
+                if (tex.format == RenderFormat::D32_FLOAT_S8_UINT || tex.format == RenderFormat::D32_FLOAT || tex.format == RenderFormat::R32_FLOAT)
                 {
                     float d; memcpy(&d, row + size_t(x) * 4, 4);
                     uint32_t g = uint32_t(std::clamp(d, 0.0f, 1.0f) * 255.0f + 0.5f);

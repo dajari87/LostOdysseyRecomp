@@ -276,7 +276,7 @@ InstallerResult ShowInstallerUI(const std::filesystem::path& executableDirectory
     windowHeight = std::max(1, windowHeight);
 
     SDL_Window* window = SDL_CreateWindow(
-        "Lost Odyssey Recomp - Game Content Installer",
+        "Lost Odyssey Recomp - PC Performance Edition | Import",
         windowWidth, windowHeight,
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
     );

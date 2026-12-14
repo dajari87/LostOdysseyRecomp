@@ -244,7 +244,11 @@ namespace os::shaderlog
         }
     }
 
-    inline void OpenForRuntime(const std::filesystem::path& runtimePath)
+    inline void OpenForRuntime(const std::filesystem::path&)
+    {
+        return;
+    }
+    inline void OpenForRuntimeUnused(const std::filesystem::path& runtimePath)
     {
 #ifdef _WIN32
         const wchar_t* configured = _wgetenv(L"LO_SHADER_LOG_FILE");
@@ -307,6 +311,6 @@ namespace os::shaderlog
     }
 }
 
-#define SHADER_LOG_INFO(category, space, ...) os::shaderlog::Log(LogType::Info, category, os::shaderlog::HashNamespace::space, __VA_ARGS__)
+#define SHADER_LOG_INFO(category, space, ...) ((void)0)
 #define SHADER_LOG_WARNING(category, space, ...) os::shaderlog::Log(LogType::Warning, category, os::shaderlog::HashNamespace::space, __VA_ARGS__)
 #define SHADER_LOG_ERROR(category, space, ...) os::shaderlog::Log(LogType::Error, category, os::shaderlog::HashNamespace::space, __VA_ARGS__)

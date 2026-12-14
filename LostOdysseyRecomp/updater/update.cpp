@@ -1,5 +1,4 @@
 #include "update.h"
-#include <settings/ini.h>
 
 #include <algorithm>
 #include <array>
@@ -7,6 +6,12 @@
 #include <cctype>
 #include <fstream>
 #include <set>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <os/json.h>
 
@@ -141,11 +146,40 @@ bool IsSafePayloadPath(const std::filesystem::path &path, std::string &error)
         return false;
     }
     for (const auto &component : path)
+    {
         if (component.empty() || component == "." || component == "..")
         {
             error = "payload path contains an unsafe component";
             return false;
         }
+        const auto name = Lower(PathUtf8(component));
+        if (name.back() == '.' || name.back() == ' ' ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) {
+                // Release payloads never need DOS short-name aliases.
+                return c < 32 || c == 127 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || c == '~';
+            }))
+        {
+            error = "payload path contains a Windows-ambiguous component";
+            return false;
+        }
+        auto stem = name.substr(0, name.find('.'));
+        while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+        if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+            stem == "conin$" || stem == "conout$" ||
+            ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.size() == 4 && stem[3] >= '0' && stem[3] <= '9') ||
+            stem == "com\xc2\xb9" || stem == "com\xc2\xb2" || stem == "com\xc2\xb3" ||
+            stem == "lpt\xc2\xb9" || stem == "lpt\xc2\xb2" || stem == "lpt\xc2\xb3")
+        {
+            error = "payload path contains a Windows device name";
+            return false;
+        }
+#ifdef _WIN32
+        const auto wideStem = PathFromUtf8(stem).wstring();
+        if (CompareStringOrdinal(wideStem.c_str(), -1, L"CONIN$", -1, TRUE) == CSTR_EQUAL ||
+            CompareStringOrdinal(wideStem.c_str(), -1, L"CONOUT$", -1, TRUE) == CSTR_EQUAL)
+        { error = "payload path contains a Windows device name"; return false; }
+#endif
+    }
     const auto generic = PathUtf8(path);
     if (generic.find('\\') != std::string::npos || generic.find(':') != std::string::npos || generic.find('\0') != std::string::npos)
     {
@@ -156,11 +190,50 @@ bool IsSafePayloadPath(const std::filesystem::path &path, std::string &error)
     static const std::set<std::string> mutableNames = {
         "save", "profile", "cache", "logs", "captures", "game", "settings.ini", "game-path.txt"
     };
-    if (mutableNames.contains(first))
+    bool protectedName = mutableNames.contains(first);
+#ifdef _WIN32
+    // NTFS name lookup is Unicode case-insensitive, not just ASCII lowercase.
+    for (const auto& name : mutableNames)
+        if (CompareStringOrdinal(path.begin()->c_str(), -1, PathFromUtf8(name).c_str(), -1, TRUE) == CSTR_EQUAL)
+            protectedName = true;
+#endif
+    if (protectedName)
     {
         error = "payload attempts to replace user data: " + first;
         return false;
     }
+    return true;
+}
+
+bool IsSafeUpdateDestination(const std::filesystem::path &root, const std::filesystem::path &relative,
+                             std::string &error)
+{
+    if (!IsSafePayloadPath(relative, error)) return false;
+    std::error_code ec;
+    auto current = root;
+    // Reject existing redirected components, including a redirected staging root.
+    // This is a preflight check, not a defense against a same-user concurrent race.
+    auto safe = [&](const std::filesystem::path& value) {
+        const auto status = std::filesystem::symlink_status(value, ec);
+        if (ec == std::errc::no_such_file_or_directory) { ec.clear(); return true; }
+        if (ec) return false;
+        if (std::filesystem::is_symlink(status)) return false;
+#ifdef _WIN32
+        const DWORD attributes = GetFileAttributesW(value.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+#endif
+        return true;
+    };
+    std::filesystem::path ancestor;
+    for (const auto& part : root) {
+        ancestor /= part;
+        if (!safe(ancestor)) { error = "update root contains a symlink or reparse point"; return false; }
+    }
+    for (const auto& part : relative) {
+        current /= part;
+        if (!safe(current)) { error = "update destination contains a symlink or reparse point"; return false; }
+    }
+    if (!IsWithin(current, root)) { error = "update destination escapes its root"; return false; }
     return true;
 }
 
@@ -295,10 +368,10 @@ StartupPreferences ReadStartupPreferences(const std::filesystem::path &settingsP
         const auto equal = line.find('=');
         if (equal == std::string::npos) continue;
         uint32_t value = 0;
-        const auto digits = settings::ini::Trim(std::string_view(line).substr(equal + 1));
+        const auto digits = line.substr(equal + 1);
         const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
         if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) continue;
-        const auto key = settings::ini::Trim(std::string_view(line).substr(0, equal));
+        const auto key = line.substr(0, equal);
         if (key == "ui_language") result.uiLanguage = value;
         else if (key == "automatic_updates" && value <= 1) result.automaticUpdates = value == 1;
         else if (key == "diagnostic_log" && value <= 1) result.debugLog = value == 1;
@@ -424,6 +497,8 @@ bool ValidateApplyPlan(const ApplyPlan &plan, std::string &error)
         }
         if (!seen.insert(Lower(PathUtf8(file.path))).second) { error = "apply plan contains duplicate paths"; return false; }
         const auto staged = plan.stageRoot / file.path;
+        if (!IsSafeUpdateDestination(plan.stageRoot, file.path, error) ||
+            !IsSafeUpdateDestination(plan.installRoot, file.path, error)) return false;
         std::error_code filesystemError;
         if (!std::filesystem::is_regular_file(staged, filesystemError) || filesystemError)
         {

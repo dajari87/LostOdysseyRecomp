@@ -9,7 +9,7 @@ if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS LO_MINIMUM_MACOS)
     message(STATUS "Raising CMAKE_OSX_DEPLOYMENT_TARGET from ${CMAKE_OSX_DEPLOYMENT_TARGET} to ${LO_MINIMUM_MACOS}")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "${LO_MINIMUM_MACOS}" CACHE STRING "Minimum macOS deployment target" FORCE)
 endif()
-project(LostOdysseyRecomp VERSION 1.2.0 LANGUAGES C CXX)
+project(LostOdysseyRecomp VERSION 0.1.0 LANGUAGES C CXX)
 include(GNUInstallDirs)
 # Source version, not a release/commit or clean-checkout assertion.
 # Capture before nested projects can replace PROJECT_VERSION in their scope.
@@ -35,16 +35,26 @@ if(LO_BUILD_ANDROID_PROBE)
     add_subdirectory(tools/android_probe)
     return()
 endif()
-# Sandy Bridge baseline (AVX): lets simde map VMX ops to real SSE4.1/AVX intrinsics
-# instead of scalar fallbacks (which pull in C23 roundeven*). Same as UnleashedRecomp.
-# Guarded to x86 so non-x86 Clang builds do not receive an invalid -march; on
-# AArch64, simde maps VMX ops to NEON, which is always available.
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND LO_TARGET_ISA MATCHES "^x86")
+# The runtime and generated code use separate CPU targets. The fallback must
+# also override the baseline for generated guest code and static libraries.
+option(LO_PC_FALLBACK "Build the Windows x64 compatibility runtime without AVX" OFF)
+if(DEFINED LO_PC_CONFIGURED_FALLBACK AND NOT "${LO_PC_CONFIGURED_FALLBACK}" STREQUAL "${LO_PC_FALLBACK}")
+    message(FATAL_ERROR "Use separate build directories for Performance and Compatibility")
+endif()
+set(LO_PC_CONFIGURED_FALLBACK "${LO_PC_FALLBACK}" CACHE INTERNAL "Configured CPU tier")
+if(LO_PC_FALLBACK)
+    if(NOT WIN32 OR NOT LO_TARGET_ISA MATCHES "^x86" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "PC fallback requires Windows x64 and Clang")
+    endif()
+    set(LO_TARGET_ARCH "x86-64-v2" CACHE STRING "Compatibility ISA" FORCE)
+    set(LO_TURBO_PC OFF CACHE BOOL "Disable v3 for compatibility build" FORCE)
+    set(SDL_AVX OFF CACHE BOOL "No AVX routines in fallback" FORCE)
+    set(SDL_AVX2 OFF CACHE BOOL "No AVX2 routines in fallback" FORCE)
+    set(SDL_AVX512F OFF CACHE BOOL "No AVX-512 routines in fallback" FORCE)
+    add_compile_definitions(LO_PC_FALLBACK=1)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND LO_TARGET_ISA MATCHES "^x86")
     add_compile_options(-march=sandybridge)
 endif()
-# Optimization, target architecture, LTO, PGO, and BOLT options. On x86 the default
-# architecture repeats the sandybridge baseline above (benign duplicate flag);
-# an explicit LO_TARGET_ARCH comes later on the command line and wins.
 include(cmake/LoOptimization.cmake)
 include(cmake/LoDlss.cmake)
 include(cmake/LoStreamline.cmake)

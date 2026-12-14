@@ -27,21 +27,20 @@ namespace os::logger
     inline std::mutex g_mutex;
     // Info and Kernel lines need the Debug log setting; main applies it once
     // the settings file has been read, the settings menu when it is saved.
-    inline std::atomic<bool> g_infoTrace{true};
-    inline std::atomic<bool> g_kernelTrace{true};
+    inline std::atomic<bool> g_infoTrace{false};
+    inline std::atomic<bool> g_kernelTrace{false};
     inline bool g_quietKernel = false; // --quiet-kernel
 
     // LO_DEBUG_LOG=1 forces the debug log on (test harnesses), =0 off.
-    inline void SetDebugLog(bool enabled)
+    inline void SetDebugLog(bool)
     {
-        if (const char* forced = getenv("LO_DEBUG_LOG"); forced && *forced)
-            enabled = forced[0] != '0';
-        g_infoTrace.store(enabled, std::memory_order_relaxed);
-        g_kernelTrace.store(enabled && !g_quietKernel, std::memory_order_relaxed);
+        // keep warnings, errors, and crash reports; strip info/kernel trace chatter.
+        g_infoTrace.store(false, std::memory_order_relaxed);
+        g_kernelTrace.store(false, std::memory_order_relaxed);
     }
     // Opened once by main; intentionally kept open until process termination.
     inline FILE* g_file = nullptr;
-    inline const bool g_verbose = getenv("LO_VERBOSE") != nullptr;
+    inline constexpr bool g_verbose = false;
 
     // Every line carries the seconds since the process started and a short
     // thread tag, so a log can be read as a timeline ("what was it doing at
@@ -113,11 +112,11 @@ namespace os::logger
 #define LOG_IMPL(type, ...) os::logger::Log(LogType::type, nullptr, __VA_ARGS__)
 #define LOGFN_IMPL(type, ...) os::logger::Log(LogType::type, __FUNCTION__, __VA_ARGS__)
 
-#define LOG_INFO(...)      LOG_IMPL(Info, __VA_ARGS__)
+#define LOG_INFO(...)      ((void)0)
 #define LOG_NOTICE(...)    LOG_IMPL(Notice, __VA_ARGS__)
 #define LOG_WARNING(...)   LOG_IMPL(Warning, __VA_ARGS__)
 #define LOG_ERROR(...)     LOG_IMPL(Error, __VA_ARGS__)
-#define LOG_VERBOSE(...)   LOG_IMPL(Verbose, __VA_ARGS__)
+#define LOG_VERBOSE(...)   ((void)0)
 #define LOGFN_INFO(...)    LOGFN_IMPL(Info, __VA_ARGS__)
 #define LOGFN_WARNING(...) LOGFN_IMPL(Warning, __VA_ARGS__)
 #define LOGFN_ERROR(...)   LOGFN_IMPL(Error, __VA_ARGS__)

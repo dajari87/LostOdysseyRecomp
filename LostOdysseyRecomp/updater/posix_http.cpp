@@ -1,5 +1,6 @@
 #if !defined(_WIN32) && !defined(__ANDROID__)
 #include "http.h"
+#include "resource_limits.h"
 #include "progress.h"
 
 #include <curl/curl.h>
@@ -88,12 +89,15 @@ struct DownloadContext
     uint64_t expectedSize;
     uint64_t total = 0;
     bool cancelled = false;
+    bool limitExceeded = false;
 };
 
 size_t WriteDownload(void *data, size_t size, size_t count, void *context)
 {
     auto &download = *static_cast<DownloadContext *>(context);
     const uint64_t bytes = uint64_t(size) * uint64_t(count);
+    if ((size && count > SIZE_MAX / size) || !limits::CanDownload(download.total, bytes, download.expectedSize))
+    { download.limitExceeded = true; return 0; }
     download.output.write(static_cast<const char *>(data), std::streamsize(bytes));
     if (!download.output) return 0;
     download.total += bytes;
@@ -124,6 +128,7 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
                   const DownloadProgress &progress, std::string &error, bool &cancelled)
 {
     cancelled = false;
+    if (expectedSize > limits::Download) { error = "download exceeds its size limit"; return false; }
     if (!IsHttpsUrl(url))
     {
         error = "update URL does not use HTTPS";
@@ -157,6 +162,7 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
     curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effectiveUrl);
     const bool finalIsHttps = effectiveUrl && IsHttpsUrl(effectiveUrl);
     curl_easy_cleanup(curl);
+    if (download.limitExceeded) { error = "download exceeded its expected size or byte limit"; return false; }
     if (download.cancelled)
     {
         cancelled = true;
@@ -168,6 +174,7 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
     if (status != 200) { error = "update server returned HTTP " + std::to_string(status); return false; }
     output.flush();
     if (!output) { error = "could not write update download"; return false; }
+    if (!limits::DownloadComplete(download.total, expectedSize)) { error = "download size differs from expected size"; return false; }
     return true;
 }
 
