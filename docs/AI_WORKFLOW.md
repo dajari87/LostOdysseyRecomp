@@ -99,7 +99,7 @@ A subagent report is input, not a conclusion. The main agent must read the diff 
 - First download the attachments to `_keep/<issue>/` locally. Read the complete logs from start to finish.
 - Put similar reports in one table. For each crash, list which map, which battle, or how many seconds after which video it happened. Then look for common graphics cards, backends, settings, mods, and scenes across players and versions.
 - The automatic triage bot is only a starting point. It often links unrelated issues.
-- When the evidence is not enough, ask the player for a debug log and a save. Debug logging is now on by default, and DRED for D3D12 is also enabled.
+- When the evidence is not enough, ask the player for a debug log and a save. Debug logging is enabled by default. Direct3D 12 crash diagnostics require LO_D3D12_DRED=1 at launch.
 
 ### 4.2 Locating the Code
 

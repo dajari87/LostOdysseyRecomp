@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <string>
 
@@ -82,12 +83,10 @@ namespace gpu::dred
         }
     }
 
-    void ConfigureBeforeDeviceCreation(bool debugLog)
+    void ConfigureBeforeDeviceCreation()
     {
-        bool want = debugLog;
-        if (const char* forced = getenv("LO_D3D12_DRED"); forced && *forced)
-            want = forced[0] != '0';
-        if (!want) return;
+        const char* request = std::getenv("LO_D3D12_DRED");
+        if (!request || std::strcmp(request, "1") != 0) return;
         ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
         const HRESULT hr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
         if (FAILED(hr) || !settings)

@@ -55,6 +55,10 @@ namespace gpu::geometry_prepare
     }
 
     template<unsigned Endian>
+#if defined(__clang__) && defined(LO_PC_FALLBACK)
+    // The scalar loop has different control flow from the profiled AVX2 loop.
+    __attribute__((no_profile_instrument_function))
+#endif
     inline void CopyDwordsSwappedImpl(uint8_t* dst, const uint8_t* src, size_t dwords)
     {
 #if defined(__AVX2__)
@@ -150,6 +154,10 @@ namespace gpu::geometry_prepare
     }
 
     template<bool Wide, unsigned Endian>
+#if defined(__clang__) && defined(LO_PC_FALLBACK)
+    // The scalar loop has different control flow from the profiled AVX2 loop.
+    __attribute__((no_profile_instrument_function))
+#endif
     inline void Convert(const uint8_t* src, uint32_t* dst, uint32_t count)
     {
         if (!count) return;

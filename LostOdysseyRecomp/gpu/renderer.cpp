@@ -2,6 +2,7 @@
 #if defined(LO_RENDERER_PGO_GENERATE)
 extern "C" int __llvm_profile_write_file(void);
 #endif
+#include "driver_cache_save.h"
 #include "taa_binding_evidence.h"
 #include "scene_aa_provenance.h"
 #include "scene_copy_promotion_policy.h"
@@ -912,6 +913,7 @@ namespace gpu::renderer
             std::filesystem::path driverCachePath;
             std::atomic<size_t> driverCacheBytes{0}; // largest size loaded, written or skipped above the cap
             std::future<std::string> driverCacheWrite;
+            gpu::pipeline_cache::DriverCacheSave driverSave;
             // Draw-time pipeline creations (misses) of the current frame. A shader is
             // "seen" when an earlier recipe or created pipeline used it.
             std::unordered_set<uint64_t> pipelineShadersSeen[2];
@@ -1040,12 +1042,19 @@ namespace gpu::renderer
                 std::vector<std::shared_ptr<PrefetchJob>> finishedJobs;
                 std::vector<std::thread> workers;
                 bool stop = false;
-                ~PrefetchPool()
+                void StopAndJoin()
                 {
-                    { std::lock_guard lock(mutex); stop = true; draw.clear(); scene.clear(); siblings.clear(); startup.clear(); specialise.clear(); seeded.clear(); }
+                    {
+                        std::lock_guard lock(mutex);
+                        stop = true;
+                        draw.clear(); scene.clear(); siblings.clear();
+                        startup.clear(); specialise.clear(); seeded.clear();
+                    }
                     wake.notify_all();
                     for (auto& worker : workers) worker.join();
+                    workers.clear();
                 }
+                ~PrefetchPool() { StopAndJoin(); }
             } prefetchPool;
             // Declared after the shader and pipeline maps and the pool so it stops
             // first: it may wait for shader jobs the workers run.
@@ -1054,7 +1063,12 @@ namespace gpu::renderer
                 std::atomic<bool> finished{false};
                 std::atomic<uint32_t> completed{0};
                 std::thread thread;
-                ~LibraryPrecompile() { stop = true; if (thread.joinable()) thread.join(); }
+                void StopAndJoin()
+                {
+                    stop = true;
+                    if (thread.joinable()) thread.join();
+                }
+                ~LibraryPrecompile() { StopAndJoin(); }
             } libraryPrecompile;
             std::unordered_map<RenderTargetKey, std::unique_ptr<HostTexture>, RenderTargetKeyHash> renderTargets;
             std::unordered_map<TextureKey, std::unique_ptr<HostTexture>, TextureKeyHash> textures;
@@ -6276,6 +6290,8 @@ void main()
             void SaveDriverPipelineCache(bool wait)
             {
                 if (driverCachePath.empty()) return;
+                driverSave.pending = true;
+                if (!driverSave.Due(std::chrono::steady_clock::now(), wait)) return;
                 if (driverCacheWrite.valid()) {
                     if (!wait && driverCacheWrite.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
                     if (const auto error = driverCacheWrite.get(); !error.empty())
@@ -6283,6 +6299,7 @@ void main()
                 }
                 try {
                     driverCacheWrite = std::async(std::launch::async, [this] { return WriteDriverPipelineCache(); });
+                    driverSave.Started(std::chrono::steady_clock::now());
                     if (wait)
                         if (const auto error = driverCacheWrite.get(); !error.empty())
                             LOG_WARNING("renderer: driver pipeline cache write: {}", error);
@@ -6444,7 +6461,10 @@ void main()
                         pipelineRecipesDirty = true;
                     }
                 }
-                if (!pipelineRecipesDirty) return;
+                if (!pipelineRecipesDirty) {
+                    if (!force && driverSave.pending) SaveDriverPipelineCache(false);
+                    return;
+                }
                 try {
                     pipelineWrite = std::async(std::launch::async, [path = RecipePath(), snapshot = LearnedRecipes()] {
                         return gpu::pipeline_cache::Write(path, snapshot, xenos::cache::Version, kPipelineRecipeVersion, ValidPipelineRecipe);
@@ -7113,19 +7133,13 @@ void main()
                 if (reuseBundle && !moveLegacyFiles) {
                     uint32_t modules = 0, cachedFailures = 0;
                     double moduleMs = 0;
-                    // Metal module creation (SPIR-V to MSL plus the Metal compiler)
-                    // dominates a warm start, so records are collected in bounded
-                    // batches and each batch is built in parallel; MTLDevice is
-                    // thread-safe. Other backends create modules inline.
+                    // Vulkan and Metal can create independent SPIR-V modules in parallel.
                     struct PendingModule { bool pixel; uint64_t hash; std::vector<uint8_t> binary; std::unique_ptr<RenderShader> shader; };
                     std::vector<PendingModule> pendingModules;
-                    const bool parallelModules = video::IsMetal();
+                    const bool parallelModules = vulkan;
                     constexpr size_t kModuleBatch = 256;
-                    // Metal builds only shaders used by recorded pipeline recipes at
-                    // a warm start; GetShader builds the rest from the SPIR-V cache on
-                    // first use. Building all ~28k takes ~10 s and keeps every library
-                    // resident. The first launch still builds all of them, warming
-                    // Metal's own compiler cache for later first uses.
+                    // Warm only modules used by the corpus or learned recipes.
+                    // GetShader checks the local shader store on first use of the rest.
                     // LO_SHADER_EAGER_MODULES=1 restores eager creation.
                     const bool lazyModules = parallelModules && !getenv("LO_SHADER_EAGER_MODULES");
                     std::unordered_set<uint64_t> wantedModules[2];
@@ -7152,7 +7166,7 @@ void main()
                         };
                         const size_t workers = std::min<size_t>(pendingModules.size(),
                             std::max(1u, std::thread::hardware_concurrency()));
-                        std::vector<std::thread> threads;
+                        std::vector<std::jthread> threads;
                         for (size_t t = 1; t < workers; ++t) threads.emplace_back(work);
                         work();
                         for (auto& thread : threads) thread.join();
@@ -7210,7 +7224,7 @@ void main()
                         LOG_INFO("renderer: startup bundle hit: {} records, {} modules ready, {} cached failures; 0 source content reads, 0 translations, 0 DXC attempts, {} bytes verified/read",
                             loaded.records, modules, cachedFailures, loaded.bytesRead);
                         if (lazyModules)
-                            LOG_INFO("renderer: {} shader modules deferred to first use (Metal)", deferredModules);
+                            LOG_INFO("renderer: {} shader modules deferred to first use", deferredModules);
                         LOG_INFO("renderer: startup bundle elapsed {:.0f} ms including {:.0f} ms device module creation; source discovery/expansion skipped",
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-wholeStarted).count(), moduleMs);
                         ResetTimers();
@@ -15287,6 +15301,11 @@ void main()
         Renderer* g_renderer = nullptr;
         // Held while Shutdown deletes the renderer and while an exit flush uses it.
         std::mutex g_exitFlushMutex;
+        // Training adds an LLVM profile writer here, changing the control flow
+        // of this once-only exit callback between generation and use.
+#if defined(__clang__)
+        __attribute__((no_profile_instrument_function))
+#endif
         void FlushCachesForExit()
         {
             std::lock_guard lock(g_exitFlushMutex);
@@ -15342,10 +15361,14 @@ void main()
                 if (g_renderer->temporalUpscaler && slot.srUseId && !slot.submitted)
                     g_renderer->temporalUpscaler->OnDiscarded(slot.srUseId);
 #endif
+            // The library builder can wait for shader jobs owned by the pool.
+            // Join in dependency order before exporting the driver's pipeline cache.
+            g_renderer->libraryPrecompile.StopAndJoin();
+            g_renderer->prefetchPool.StopAndJoin();
+            std::lock_guard lock(g_exitFlushMutex);
             g_renderer->SavePipelineRecipes(true);
             g_renderer->SaveDriverPipelineCache(true);
             gpu::pipeline_prepare::Publish(0, 0);
-            std::lock_guard lock(g_exitFlushMutex);
             delete g_renderer;
             g_renderer = nullptr;
         }

@@ -2615,7 +2615,7 @@ namespace gpu::video
                 g_dlssController = std::make_unique<dlss::Controller>(DlssApplicationDataPath(), DlssRuntimePath());
                 g_temporalUpscaler = std::make_unique<TemporalUpscaler>(*g_dlssController);
                 startupWatch.Step("D3D12 interface creation");
-                dred::ConfigureBeforeDeviceCreation(settings::GetConfig().debugLog);
+                dred::ConfigureBeforeDeviceCreation();
                 g_interface = plume::CreateD3D12Interface();
             }
 #elif LO_PLATFORM_MACOS

@@ -143,7 +143,7 @@ std::vector<uint32_t> GetResolvedAddresses() { return {}; }
 void DumpRenderTargets(const char*) {}
 }
 namespace gpu::dred {
-void ConfigureBeforeDeviceCreation(bool) {}
+void ConfigureBeforeDeviceCreation() {}
 bool Enabled() { return false; }
 void LogRemovedDevice(ID3D12Device*) {}
 }

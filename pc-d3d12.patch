@@ -1,0 +1,193 @@
+diff --git a/plume_d3d12.cpp b/plume_d3d12.cpp
+index 29cddfd..14e69f0 100644
+--- a/plume_d3d12.cpp
++++ b/plume_d3d12.cpp
+@@ -841,10 +841,19 @@ namespace plume {
+         uint32_t retOffset = blockOffsetIt->first;
+         uint32_t newOffset = retOffset + size;
+         uint32_t newSize = blockOffsetIt->second.size - size;
+-        sizeFreeBlockMap.erase(blockSizeIt);
+-        offsetFreeBlockMap.erase(blockOffsetIt);
+         if (newSize > 0) {
+-            addFreeBlock(newOffset, newSize);
++            // Reuse both tree nodes when splitting a free range.
++            auto bySize = sizeFreeBlockMap.extract(blockSizeIt);
++            auto byOffset = offsetFreeBlockMap.extract(blockOffsetIt);
++            byOffset.key() = newOffset;
++            byOffset.mapped().size = newSize;
++            auto range = offsetFreeBlockMap.insert(std::move(byOffset)).position;
++            bySize.key() = newSize;
++            bySize.mapped() = range;
++            range->second.sizeMapIterator = sizeFreeBlockMap.insert(std::move(bySize));
++        } else {
++            sizeFreeBlockMap.erase(blockSizeIt);
++            offsetFreeBlockMap.erase(blockOffsetIt);
+         }
+
+         freeSize -= size;
+@@ -2034,7 +2043,9 @@ namespace plume {
+                 resourceBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                 return true;
+             }
+-            else if (supportsUAV) {
++            // Capability alone does not imply a UAV hazard in read/copy states.
++            else if (supportsUAV && (stateBefore & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
++                                                    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE))) {
+                 resourceBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                 resourceBarrier.UAV.pResource = resource;
+                 return true;
+@@ -2815,6 +2826,14 @@ namespace plume {
+         D3D12_GPU_VIRTUAL_ADDRESS gpuVA = static_cast<const D3D12Buffer*>(bufferReference.ref)->d3d->GetGPUVirtualAddress() + bufferReference.offset;
+         const auto& [rootParamIndex, type] = activePipelineLayout->rootDescriptorRootIndicesAndTypes[rootDescriptorIndex];
+
++        // A root parameter has exactly one type within a signature. The table
++        // cache is already cleared on signature changes, resets and SDK handoffs.
++        auto &bindings = setCompute ? computeRootTables : graphicsRootTables;
++        if (rootParamIndex >= bindings.size()) bindings.resize(rootParamIndex + 1);
++        auto &binding = bindings[rootParamIndex];
++        if (binding.valid && binding.handle == gpuVA) return;
++        binding = {gpuVA, true};
++
+         if (setCompute) {
+             switch (type) {
+             case RenderRootDescriptorType::CONSTANT_BUFFER:
+@@ -2994,7 +3013,6 @@ namespace plume {
+         if (signalFence != nullptr) {
+             D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(signalFence);
+             d3d->Signal(interfaceFence->d3d, interfaceFence->fenceValue);
+-            interfaceFence->d3d->SetEventOnCompletion(interfaceFence->fenceValue, interfaceFence->fenceEvent);
+             interfaceFence->fenceValue++;
+         }
+     }
+@@ -3003,7 +3021,14 @@ namespace plume {
+         assert(fence != nullptr);
+
+         D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(fence);
+-        WaitForSingleObjectEx(interfaceFence->fenceEvent, INFINITE, FALSE);
++        // Register only on demand. The presentation path arms its own wait.
++        const UINT64 target = interfaceFence->fenceValue - 1;
++        if (interfaceFence->d3d->GetCompletedValue() >= target) return;
++        // With a null event D3D12 waits synchronously for this exact value.
++        const HRESULT result = interfaceFence->d3d->SetEventOnCompletion(target, nullptr);
++        if (FAILED(result)) {
++            PLUME_LOG_ERROR("D3D12", "SetEventOnCompletion", LogErrorDomain::HResult, result, "");
++        }
+     }
+
+     // D3D12Buffer
+@@ -3281,6 +3306,9 @@ namespace plume {
+
+         const uint8_t *dataBytes = reinterpret_cast<const uint8_t *>(data);
+         this->d3d = std::vector(dataBytes, dataBytes + size);
++        // Shader bytecode is immutable and shared by many pipeline variants.
++        bytecodeHash = 0xcbf29ce484222325ULL;
++        for (const uint8_t byte : d3d) bytecodeHash = (bytecodeHash ^ byte) * 0x100000001B3ULL;
+     }
+
+     D3D12Shader::~D3D12Shader() { }
+@@ -3512,21 +3540,22 @@ namespace plume {
+
+         // Library entries are named after the caller's state key and the shader
+         // bytecode, so a translator change never reuses a stale name.
+-        ID3D12PipelineLibrary *library = (desc.cacheKey != 0) ? device->pipelineLibrary : nullptr;
++        // Serialize only concurrent requests for the same name (or stripe).
++        // Other workers can load and compile in parallel. Shared access keeps
++        // serialization and library replacement exclusive with native calls.
++        std::unique_lock<std::mutex> keyLock;
+         wchar_t libraryName[24] = {};
+-        if (library != nullptr) {
++        if (desc.cacheKey != 0) {
+             uint64_t name = desc.cacheKey;
+-            for (const D3D12_SHADER_BYTECODE *code : { &psoDesc.VS, &psoDesc.PS, &psoDesc.GS }) {
+-                const uint8_t *bytes = static_cast<const uint8_t *>(code->pShaderBytecode);
+-                for (SIZE_T i = 0; i < code->BytecodeLength; i++) {
+-                    name = (name ^ bytes[i]) * 0x100000001B3ULL;
+-                }
+-
+-                name = (name ^ code->BytecodeLength) * 0x100000001B3ULL;
++            for (const D3D12Shader *shader : { vertexShader, pixelShader, geometryShader }) {
++                name = (name ^ (shader ? shader->bytecodeHash : 0)) * 0x100000001B3ULL;
++                name = (name ^ (shader ? shader->d3d.size() : 0)) * 0x100000001B3ULL;
+             }
+-
+-            swprintf(libraryName, 24, L"%016llx", static_cast<unsigned long long>(name));
+-            if (SUCCEEDED(library->LoadGraphicsPipeline(libraryName, &psoDesc, IID_PPV_ARGS(&d3d)))) {
++            swprintf(libraryName, 24, L"p2-%016llx", static_cast<unsigned long long>(name));
++            keyLock = std::unique_lock<std::mutex>(device->pipelineKeyLocks[(name ^ (name >> 32)) & 127]);
++            std::shared_lock lock(device->pipelineLibraryMutex);
++            auto *library = device->pipelineLibrary;
++            if (library && SUCCEEDED(library->LoadGraphicsPipeline(libraryName, &psoDesc, IID_PPV_ARGS(&d3d)))) {
+                 return;
+             }
+
+@@ -3534,10 +3563,9 @@ namespace plume {
+         }
+
+         const HRESULT res = device->d3d->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&d3d));
+-        if (SUCCEEDED(res) && (library != nullptr)) {
+-            // E_INVALIDARG when another thread stored the same name first.
+-            std::lock_guard<std::mutex> lock(device->pipelineLibraryMutex);
+-            library->StorePipeline(libraryName, d3d);
++        if (SUCCEEDED(res) && keyLock.owns_lock()) {
++            std::shared_lock lock(device->pipelineLibraryMutex);
++            if (device->pipelineLibrary) device->pipelineLibrary->StorePipeline(libraryName, d3d);
+         }
+
+         if (FAILED(res)) {
+@@ -4525,7 +4553,7 @@ namespace plume {
+
+     bool D3D12Device::loadPipelineCache(const void *data, size_t size, bool &accepted) {
+         accepted = false;
+-        std::lock_guard<std::mutex> lock(pipelineLibraryMutex);
++        std::unique_lock lock(pipelineLibraryMutex);
+         if (pipelineLibrary != nullptr) {
+             pipelineLibrary->Release();
+             pipelineLibrary = nullptr;
+@@ -4555,7 +4583,7 @@ namespace plume {
+
+     bool D3D12Device::getPipelineCacheData(std::vector<uint8_t> &data) {
+         data.clear();
+-        std::lock_guard<std::mutex> lock(pipelineLibraryMutex);
++        std::unique_lock lock(pipelineLibraryMutex);
+         if (pipelineLibrary == nullptr) {
+             return false;
+         }
+@@ -4570,7 +4598,7 @@ namespace plume {
+     }
+
+     size_t D3D12Device::getPipelineCacheSize() {
+-        std::lock_guard<std::mutex> lock(pipelineLibraryMutex);
++        std::unique_lock lock(pipelineLibraryMutex);
+         return (pipelineLibrary != nullptr) ? pipelineLibrary->GetSerializedSize() : 0;
+     }
+
+diff --git a/plume_d3d12.h b/plume_d3d12.h
+index ba99892..4a32047 100644
+--- a/plume_d3d12.h
++++ b/plume_d3d12.h
+@@ -10,6 +10,7 @@
+ #include "plume_render_interface.h"
+
+ #include <map>
++#include <shared_mutex>
+ #include <mutex>
+ #include <unordered_map>
+
+@@ -412,6 +413,7 @@ namespace plume {
+     };
+
+     struct D3D12Shader : RenderShader {
++        uint64_t bytecodeHash = 0;
+         std::vector<uint8_t> d3d;
+         std::string entryPointName;
+         D3D12Device *device = nullptr;
+@@ -524,7 +526,8 @@ namespace plume {
+         // Persistent pipeline library; its seed data must outlive it.
+         ID3D12PipelineLibrary *pipelineLibrary = nullptr;
+         std::vector<uint8_t> pipelineLibraryData;
+-        std::mutex pipelineLibraryMutex;
++        std::shared_mutex pipelineLibraryMutex;
++        std::mutex pipelineKeyLocks[128];
+
+         D3D12Device(D3D12Interface *renderInterface, const std::string &preferredDeviceName);
+         ~D3D12Device() override;

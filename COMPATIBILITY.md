@@ -21,4 +21,8 @@ All three builds target Windows 11 x64 and require a modern Vulkan GPU with a cu
 
 Available options depend on your GPU and driver. CPU selection is independent of graphics settings.
 
+## Direct3D 12 crash diagnostics
+
+To collect extra diagnostics after a GPU device loss, set the environment variable `LO_D3D12_DRED=1` before launching the game. Remove it and restart after troubleshooting. The debug log setting is independent.
+
 [Disc and DLC import instructions](README.md#import-your-game)

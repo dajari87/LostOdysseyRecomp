@@ -108,6 +108,9 @@ compile_commands.json
 *.exp
 *.dmp
 *.bin
+!/shaders/pipelines_corpus.bin
+*.profraw
+*.profdata
 *.dxil
 *.cso
 *.ppm

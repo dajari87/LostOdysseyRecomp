@@ -26,6 +26,8 @@ Upstream thanked CarlosVonSexron, Atlas, stratosG, iambRad, Frenzy Fresh, José 
 | Typography | GNU Unifont and contributors. See the font provenance and SIL Open Font License notices. |
 | Other upstream platforms | SPIRV-Cross, Eden’s Turnip driver list, libadrenotools and panvk-kbase-android contributed to other targets. Android drivers are excluded from this Windows edition. |
 
+The bundled pipeline corpus comes from freefrank’s LostOdysseyRecomp shader-packs release (pipelines_corpus-183df2d935260e33.bin).
+
 ## PC Performance Edition
 
 This edition features an original LO monogram and an AI-generated illustration inspired by the Highlands of Wohl.

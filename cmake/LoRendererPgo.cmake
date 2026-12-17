@@ -1,4 +1,4 @@
-# A focused experiment: instrument only the host renderer, not generated PPC or dependencies.
+# Profile only the host renderer. Generated PPC and dependencies use their normal flags.
 set(LO_RENDERER_PGO_MODE "off" CACHE STRING "Renderer-only PGO: off, generate, use")
 set_property(CACHE LO_RENDERER_PGO_MODE PROPERTY STRINGS off generate use)
 set(LO_RENDERER_PGO_FILE "" CACHE FILEPATH "Merged renderer instrumentation profile")
@@ -7,7 +7,7 @@ if(NOT LO_RENDERER_PGO_MODE MATCHES "^(off|generate|use)$")
 endif()
 if(NOT LO_RENDERER_PGO_MODE STREQUAL "off")
     if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR NOT MSVC)
-        message(FATAL_ERROR "Renderer PGO experiment currently supports Windows clang-cl only")
+        message(FATAL_ERROR "Renderer PGO requires Windows clang-cl")
     endif()
     if(NOT LO_PGO_MODE STREQUAL "off")
         message(FATAL_ERROR "Do not combine renderer-only and whole-program PGO")
@@ -25,9 +25,11 @@ if(NOT LO_RENDERER_PGO_MODE STREQUAL "off")
         target_link_libraries(LostOdysseyRecomp PRIVATE "${_renderer_profile_runtime}")
         target_link_options(LostOdysseyRecomp PRIVATE /INCLUDE:__llvm_profile_runtime)
     else()
-        if(NOT EXISTS "${LO_RENDERER_PGO_FILE}")
+        if(NOT EXISTS "${LO_RENDERER_PGO_FILE}" OR IS_DIRECTORY "${LO_RENDERER_PGO_FILE}")
             message(FATAL_ERROR "LO_RENDERER_PGO_FILE must name an existing merged profile")
         endif()
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/gpu/renderer.cpp" APPEND PROPERTY OBJECT_DEPENDS
+            "${LO_RENDERER_PGO_FILE}")
         set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/gpu/renderer.cpp" APPEND PROPERTY COMPILE_OPTIONS
             "/clang:-fprofile-instr-use=${LO_RENDERER_PGO_FILE}")
     endif()

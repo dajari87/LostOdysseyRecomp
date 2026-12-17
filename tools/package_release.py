@@ -112,6 +112,11 @@ def main():
         package = work / name
         package.mkdir()
         shutil.copy2(runtime, package / runtime.name)
+        corpus = runtime.parent / 'shaders/pipelines_corpus.bin'
+        if corpus.read_bytes() != (ROOT / 'shaders/pipelines_corpus.bin').read_bytes():
+            raise SystemExit('Rebuild the player with the current pipeline corpus.')
+        (package / 'shaders').mkdir(exist_ok=True)
+        shutil.copy2(corpus, package / 'shaders' / corpus.name)
         shutil.copy2(ROOT / 'docs/INSTALLING.md', package / 'README.md')
         # Launcher setup, settings and folder paths; see docs/RECOMPLAUNCHER.md.
         shutil.copy2(ROOT / 'recomplauncher.json', package / 'recomplauncher.json')

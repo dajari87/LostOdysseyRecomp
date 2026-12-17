@@ -28,6 +28,7 @@ lo_add_header_test(LoMenuAnimationsTest ${CMAKE_SOURCE_DIR}/tools/tests/menu_ani
 lo_add_header_test(LoHdrOutputTest ${CMAKE_SOURCE_DIR}/tools/tests/hdr_output_test.cpp)
 lo_add_header_test(LoShadowResolutionTest ${CMAKE_SOURCE_DIR}/tools/tests/shadow_resolution_test.cpp)
 lo_add_header_test(LoHdrSceneShaderTest ${CMAKE_SOURCE_DIR}/tools/tests/hdr_scene_shader_test.cpp)
+lo_add_header_test(LoDriverCacheSaveTest ${CMAKE_SOURCE_DIR}/tools/tests/driver_cache_save_test.cpp)
 lo_add_header_test(LoTimeFieldsTest ${CMAKE_SOURCE_DIR}/tools/tests/time_fields_test.cpp)
 lo_add_header_test(LoLoadingStateTest ${CMAKE_SOURCE_DIR}/tools/tests/loading_state_test.cpp)
 lo_add_header_test(LoSoftResetTest ${CMAKE_SOURCE_DIR}/tools/tests/soft_reset_test.cpp)
@@ -181,6 +182,21 @@ else()
         COMMENT "Staging Steam library artwork" VERBATIM)
 endif()
 include("${CMAKE_SOURCE_DIR}/cmake/LoRendererPgo.cmake")
+
+if(WIN32 AND LO_OFFLINE_BUILD)
+    set(_corpus "${CMAKE_SOURCE_DIR}/shaders/pipelines_corpus.bin")
+    file(SHA256 "${_corpus}" _corpus_sha)
+    if(NOT _corpus_sha STREQUAL "183df2d935260e331284fac54c4f630ef1b9bbc4e43dfb1ad89d3d1269bf0c4f")
+        message(FATAL_ERROR "Unexpected pipeline corpus checksum")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_corpus}")
+    set_property(TARGET LostOdysseyRecomp APPEND PROPERTY LINK_DEPENDS "${_corpus}")
+    add_custom_command(TARGET LostOdysseyRecomp POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:LostOdysseyRecomp>/shaders"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_corpus}"
+                "$<TARGET_FILE_DIR:LostOdysseyRecomp>/shaders/pipelines_corpus.bin"
+        VERBATIM)
+endif()
 set(LO_BUILD_REVISION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/lo_build_revision.h")
 add_custom_target(LoBuildRevision
     COMMAND ${CMAKE_COMMAND} "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}" "-DOUTPUT=${LO_BUILD_REVISION_HEADER}"
