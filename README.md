@@ -6,10 +6,18 @@ An unofficial Windows x64 fork of **[freefrank’s Lost Odyssey Recomp](https://
 
 ## Project aims
 
-- **Higher PC performance.** Tuned CPU and renderer hot paths, profile-guided Windows builds, lower Vulkan and Direct3D 12 overhead, faster shader startup, and instant exit to desktop.
+- **Higher PC performance.** Lower CPU and graphics driver overhead across both Vulkan and Direct3D 12, fewer frame-time hitches, faster shader startup, and instant exit to desktop.
 - **Less online integration.** No auto-updater, no telemetry, no Discord Rich Presence, and no log uploaders. Works completely offline, or optionally offers a one-time download of [freefrank’s upstream shader packs](https://github.com/freefrank/LostOdysseyRecomp/releases/tag/shader-packs) on first launch so you don’t have to compile shaders locally. [Privacy details](PRIVACY.md)
 - **Automatic CPU optimization.** One launcher (**LostOdysseyRecomp.exe**) detects your CPU at startup and runs the best build for your hardware: AMD Zen 4 (AVX-512), AVX2 (`x86-64-v3`), or Compatibility (`x86-64-v2`).
 - **Modern graphics & upstream features.** Keeps NVIDIA DLSS, AMD FSR, and Intel XeSS upscaling and frame generation on supported GPUs, high frame-rate modes (30, 60, 90, and 120 FPS), the multi-disc/DLC importer, and mod support.
+
+## How the renderer is faster
+
+- **Zero mid-frame occlusion stalls (`Policy::History`):** Defaults to Unreal Engine 3’s previous-frame deferred occlusion path instead of switching to synchronous GPU query readbacks in busy areas, preserving GPU culling while eliminating multi-millisecond mid-frame fence stalls and extra render-pass breaks.
+- **Lower Vulkan command & driver overhead:** Replaces blanket pipeline flushes with tight layout-derived barriers, prevents no-op barriers from breaking active render passes, skips redundant pipeline/viewport/scissor/push-constant/descriptor/dynamic-state binds, batches `vkUpdateDescriptorSets`, and uses 256-set chunked descriptor pools with shared layouts.
+- **Direct3D 12 backend overhaul:** Zero-allocation descriptor-range splitting, redundant root-descriptor bind elision, removal of unnecessary UAV barriers on read/copy states, striped parallel PSO library loading (128 key locks + pre-hashed DXIL bytecode), on-demand fence waiting, and opt-in DRED (`LO_D3D12_DRED=1`).
+- **Faster CPU draw & geometry prep:** 2× unrolled AVX2 64-byte cache-line byte-swapping (with SSSE3 fallback) straight into persistently mapped write-combined upload arenas, direct-mapped framebuffer/attachment and pipeline hot caches, and renderer hot paths trained with Profile-Guided Optimization (PGO) across real Vulkan and D3D12 gameplay.
+- **Smoother streaming, startup & instant exit:** 8 MiB/frame upload budget for HD texture replacement mods, bundled offline pipeline corpus (`shaders/pipelines_corpus.bin`), 30-second cooldown on background driver cache saves, lazy Vulkan shader module creation on both first launch and warm starts, and instant Vulkan exit to desktop after draining GPU work and flushing caches.
 
 ## Quick start
 
