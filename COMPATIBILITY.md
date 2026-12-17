@@ -10,7 +10,7 @@ Run **LostOdysseyRecomp.exe**. The launcher checks CPU features and Windows supp
 
 ## System requirements
 
-All three builds target Windows 11 x64 and require a modern Vulkan GPU with a current driver. Choose a writable local folder with space for extracted game files, temporary imports and the shader cache. NTFS allows duplicate disc archives to share storage.
+All three builds target Windows 10 and Windows 11 (64-bit) and require a modern Vulkan or Direct3D 12 GPU with a current driver. Choose a writable local folder with space for extracted game files, temporary imports and the shader cache. NTFS allows duplicate disc archives to share storage.
 
 ## Graphics options
 

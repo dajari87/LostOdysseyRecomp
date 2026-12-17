@@ -1,6 +1,9 @@
 # PC Performance Edition changes
 
-- Vulkan now creates shader modules in parallel on warm starts and defers rarely used modules until needed.
+- Vulkan now exits to desktop immediately after draining GPU work and flushing pipeline recipes and driver caches (set `LO_VK_FULL_EXIT_DESTROY=1` to force full ICD object teardown).
+- Deferred rarely used Vulkan shader modules during first-launch shader preparation, matching warm starts.
+- Added optional one-time upstream shader pack downloads from freefrank’s GitHub release on Windows (disable with `LO_SHADER_PACK_DOWNLOAD=0` or `-DLO_ENABLE_UPSTREAM_SHADER_PACKS=OFF`).
+- Vulkan creates shader modules in parallel on warm starts and defers rarely used modules until needed.
 - Pipeline workers finish before the final driver cache save.
 - Direct3D 12 reuses descriptor allocations and shader hashes, skips redundant bindings and requests crash diagnostics only when enabled explicitly.
 - Windows command-line tools now forward progress and errors to the terminal or redirected files.
