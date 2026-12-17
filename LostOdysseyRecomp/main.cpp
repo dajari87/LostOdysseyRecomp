@@ -32,10 +32,12 @@
 #include "settings/config.h"
 #include "settings/game_path.h"
 #include "settings/restart.h"
+#if !defined(LO_OFFLINE_BUILD) || defined(LO_ENABLE_UPSTREAM_SHADER_PACKS)
+#include "updater/shader_pack_download.h"
+#endif
 #if !defined(LO_OFFLINE_BUILD)
 #include "updater/update.h"
 #include "updater/game_prompt.h"
-#include "updater/shader_pack_download.h"
 #include "updater/pipeline_corpus_download.h"
 #include "updater/apply_mode.h"
 #endif
@@ -700,8 +702,8 @@ int main(int argc, char* argv[])
     if (entry == 0)
         return 1;
 
-#if !defined(LO_OFFLINE_BUILD)
-    // After the update check and before shader preparation: when no installed
+#if !defined(LO_OFFLINE_BUILD) || defined(LO_ENABLE_UPSTREAM_SHADER_PACKS)
+    // Before shader preparation, when no installed
     // distribution pack matches the configured renderer, offer the published one.
     // Android takes the same Vulkan pack as the desktop.
     {
@@ -711,18 +713,18 @@ int main(int argc, char* argv[])
         packRequest.unboundXex = XexLoader::UnboundIdentityPrefix();
         packRequest.redownload = updater::shader_pack::TakeRedownloadRequest();
         if (packRequest.redownload) LOG_INFO("shader pack: redownload requested from Settings");
-        LOG_INFO("shader pack: {}", updater::shader_pack::PrepareAtStartup(packRequest));
-        // The pipeline recipe corpus comes from the same index, on its own thread.
-        updater::shader_pack::StartCorpusDownload(settings::GetConfig().automaticUpdates, packRequest.redownload);
+        [[maybe_unused]] const auto result = updater::shader_pack::PrepareAtStartup(packRequest);
+        LOG_INFO("shader pack: {}", result);
     }
+#endif
 
-#else
+#if defined(LO_OFFLINE_BUILD)
 #if defined(LO_PC_FALLBACK)
-    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | offline Windows x64 | x86-64-v2 compatibility");
+    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | Windows x64 | x86-64-v2 compatibility");
 #elif defined(LO_PC_ZEN4)
-    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | offline Windows x64 | znver4");
+    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | Windows x64 | znver4");
 #else
-    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | offline Windows x64 | x86-64-v3");
+    LOG_NOTICE("Lost Odyssey Recomp - PC Performance Edition " LO_SOURCE_VERSION " | Windows x64 | x86-64-v3");
 #endif
 #endif
 

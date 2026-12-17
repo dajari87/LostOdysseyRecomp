@@ -86,7 +86,7 @@ bool OpenRequest(std::string_view url, InternetHandle &session, InternetHandle &
     std::wstring host(components.lpszHostName, components.dwHostNameLength);
     std::wstring path(components.lpszUrlPath, components.dwUrlPathLength);
     if (components.dwExtraInfoLength) path.append(components.lpszExtraInfo, components.dwExtraInfoLength);
-    session.value = WinHttpOpen(L"LostOdysseyRecomp-Updater/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    session.value = WinHttpOpen(L"LostOdysseyRecomp/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.value) return WindowsApiFailure("WinHttpOpen", GetLastError(), error);
     WinHttpSetTimeouts(session.value, 1500, 1500, 3000, 5000);
@@ -171,6 +171,10 @@ bool DownloadFile(std::string_view url, const std::filesystem::path &destination
     return true;
 }
 
+#endif
+
+#if !defined(LO_OFFLINE_BUILD)
+#ifdef _WIN32
 bool Download(std::string_view url, const std::filesystem::path &destination, uint64_t expectedSize,
               ProgressWindow &progress, std::string &error, bool &cancelled)
 {
@@ -459,4 +463,5 @@ std::vector<std::wstring> CurrentLaunchArguments()
 #endif
     return result;
 }
+#endif // !LO_OFFLINE_BUILD
 } // namespace updater

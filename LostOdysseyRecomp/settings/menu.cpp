@@ -23,7 +23,7 @@
 #include <stdafx.h>
 #include "language_trace.h"
 #include <apu/audio.h>
-#if !defined(LO_OFFLINE_BUILD)
+#if !defined(LO_OFFLINE_BUILD) || defined(LO_ENABLE_UPSTREAM_SHADER_PACKS)
 #include <updater/shader_pack_download.h>
 #endif
 #include <hid/hid.h>
@@ -1170,7 +1170,10 @@ std::wstring DlssNotice()
 bool SystemRowHidden(int r)
 {
 #if defined(LO_OFFLINE_BUILD)
-    if (r == SystemUpdatesRow || r == SystemDiscordStatusRow || r == SystemCollectionRow || r == SystemShaderBundleRow) return true;
+    if (r == SystemUpdatesRow || r == SystemDiscordStatusRow || r == SystemCollectionRow) return true;
+#if !defined(LO_ENABLE_UPSTREAM_SHADER_PACKS)
+    if (r == SystemShaderBundleRow) return true;
+#endif
 #endif
 #if LO_PLATFORM_ANDROID || defined(__SWITCH__) || defined(__NX__) || !(defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
     return r == SystemDiscordStatusRow || r == SystemAddToSteamRow;
@@ -2902,7 +2905,7 @@ PPC_FUNC(sub_822F19B0)
         Publish(base, config);
         return;
     }
-#if !defined(LO_OFFLINE_BUILD)
+#if !defined(LO_OFFLINE_BUILD) || defined(LO_ENABLE_UPSTREAM_SHADER_PACKS)
     if (shaderBundlePrompt)
     {
         if (int selected = mouseDialog.exchange(-1); selected >= 0)

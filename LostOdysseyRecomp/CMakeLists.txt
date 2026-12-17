@@ -1,5 +1,6 @@
 project(LostOdysseyRecomp LANGUAGES CXX)
 set(LO_OFFLINE_BUILD ON)
+option(LO_ENABLE_UPSTREAM_SHADER_PACKS "Offer optional GitHub shader pack downloads on Windows" ON)
 
 option(LO_RENDERER_P2_SELFTEST "Build the guarded scene-copy promotion bootstrap entry" OFF)
 if(LO_RENDERER_P2_SELFTEST AND NOT LO_BUILD_GPU)
@@ -257,6 +258,14 @@ target_compile_options(LostOdysseyRecomp PRIVATE -fno-strict-aliasing -Wno-switc
 target_compile_definitions(LostOdysseyRecomp PRIVATE NOMINMAX LO_SOURCE_VERSION="${LO_SOURCE_VERSION}")
 if(LO_OFFLINE_BUILD)
     target_compile_definitions(LostOdysseyRecomp PRIVATE LO_OFFLINE_BUILD=1)
+    if(WIN32 AND LO_ENABLE_UPSTREAM_SHADER_PACKS)
+        target_sources(LostOdysseyRecomp PRIVATE
+            updater/shader_pack_index.cpp
+            updater/shader_pack_download.cpp
+            updater/windows_http.cpp)
+        target_compile_definitions(LostOdysseyRecomp PRIVATE LO_ENABLE_UPSTREAM_SHADER_PACKS=1)
+        target_link_libraries(LostOdysseyRecomp PRIVATE winhttp)
+    endif()
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/offline-runtime-sources.txt"
         CONTENT "$<JOIN:$<TARGET_PROPERTY:LostOdysseyRecomp,SOURCES>,\n>\n")
     # Locally supplied graphics SDKs are independent of online services.
