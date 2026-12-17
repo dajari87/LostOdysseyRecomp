@@ -1863,12 +1863,13 @@ namespace gpu::renderer
                         done.push_back(std::move(read));
                     }
                 }
-                ~ReplacementReader()
+                void StopAndJoin()
                 {
                     { std::lock_guard lock(mutex); stop = true; queue.clear(); }
                     wake.notify_all();
                     if (thread.joinable()) thread.join();
                 }
+                ~ReplacementReader() { StopAndJoin(); }
             } replacementReader;
             // Render thread only. Queued: requested, result not collected yet.
             // Ready: read, waiting for its texture's next lookup (dropped after
@@ -7463,6 +7464,21 @@ void main()
                 size_t cacheHits = 0, cacheMissing = 0, cacheInvalid = 0, compileAttempts = 0, compiledCount = 0, cachedFailureCount = 0;
                 size_t storeHits = 0, migratedCount = 0, cacheWriteFailures = 0;
                 uint64_t sourceUs = 0, cacheUs = 0, translateUs = 0, compileUs = 0, moduleUs = 0;
+                // Mirror the warm bundle path: on Vulkan, keep all compiled SPIR-V in
+                // LocalShaderStore and the startup bundle, but only create VkShaderModules
+                // upfront for corpus + learned recipes unless LO_SHADER_EAGER_MODULES=1.
+                const bool coldLazyModules = nativeVulkan && !getenv("LO_SHADER_EAGER_MODULES") && !getenv("LO_NO_PIPELINE_CACHE");
+                std::unordered_set<uint64_t> coldWantedModules[2];
+                if (coldLazyModules) {
+                    auto recipes = LoadRecipes(RecipePath(), false).records;
+                    if (const auto corpus = CorpusPath(); !corpus.empty())
+                        for (const auto& record : LoadRecipes(corpus, true).records) recipes.push_back(record);
+                    for (const auto& record : recipes) {
+                        coldWantedModules[0].insert(record.key.vs);
+                        if (record.key.ps) coldWantedModules[1].insert(record.key.ps);
+                    }
+                }
+                uint32_t coldDeferredModules = 0;
                 auto install = [&](PreparedSource item) {
                     sourceUs += item.sourceUs;
                     cacheUs += item.cacheUs;
@@ -7504,6 +7520,9 @@ void main()
                             entry.retry.Failed(true);
                         }
                         ++failed;
+                    } else if (coldLazyModules && LocalShaderStore() != nullptr && item.cacheWriteError.empty() &&
+                        !coldWantedModules[item.pixel ? 1 : 0].contains(item.hash)) {
+                        ++coldDeferredModules;
                     } else {
                         auto& cache = shaders[item.pixel ? 1 : 0];
                         Shader& entry = cache[item.hash];
@@ -7587,6 +7606,8 @@ void main()
                         sourceUs / 1000.0, cacheUs / 1000.0, translateUs / 1000.0, compileUs / 1000.0);
                     LOG_INFO("renderer: shader modules: {} ready, {} failed, {:.0f} ms command-thread time",
                         modulesReady, modulesFailed, moduleUs / 1000.0);
+                    if (coldDeferredModules)
+                        LOG_INFO("renderer: {} shader modules deferred to first use", coldDeferredModules);
                     LOG_INFO("renderer: prepared {} known shaders, {} failed, {} workers, {:.0f} ms elapsed",
                         done, failed, queueStats.startedWorkers,
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-started).count());
@@ -15339,6 +15360,9 @@ void main()
         return true;
     }
 
+#if defined(__clang__)
+    __attribute__((no_profile_instrument_function))
+#endif
     void Shutdown()
     {
         WaitDebugCaptureArchive();
@@ -15365,11 +15389,30 @@ void main()
             // Join in dependency order before exporting the driver's pipeline cache.
             g_renderer->libraryPrecompile.StopAndJoin();
             g_renderer->prefetchPool.StopAndJoin();
+            g_renderer->replacementReader.StopAndJoin();
             std::lock_guard lock(g_exitFlushMutex);
             g_renderer->SavePipelineRecipes(true);
             g_renderer->SaveDriverPipelineCache(true);
             gpu::pipeline_prepare::Publish(0, 0);
-            delete g_renderer;
+            const bool fastVulkanExit = video::ExitRequested() && g_renderer->nativeVulkan && !getenv("LO_VK_FULL_EXIT_DESTROY");
+            if (fastVulkanExit) {
+                // Process termination via std::_Exit(EXIT_SUCCESS) follows immediately
+                // after video::Shutdown(). All GPU work is drained, worker threads are
+                // joined, and recipes/driver caches are flushed above; close remaining
+                // file handles and let the OS reclaim thousands of Vulkan shader/pipeline
+                // handles instantaneously instead of blocking in the ICD on quit.
+                g_renderer->portableShaderExport.reset();
+                g_renderer->shaderStore.Close();
+                if (g_renderer->textureFingerprintLog) {
+                    std::fclose(g_renderer->textureFingerprintLog);
+                    g_renderer->textureFingerprintLog = nullptr;
+                }
+                if (g_renderer->debugTrace.is_open()) g_renderer->debugTrace.close();
+                if (g_renderer->p2Evidence.is_open()) g_renderer->p2Evidence.close();
+                LOG_INFO("renderer: fast Vulkan process exit (skipping bulk Vulkan object teardown)");
+            } else {
+                delete g_renderer;
+            }
             g_renderer = nullptr;
         }
     }

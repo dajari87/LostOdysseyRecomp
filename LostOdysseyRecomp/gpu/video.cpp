@@ -2338,7 +2338,16 @@ namespace gpu::video
         g_fgDispatch.reset();
         g_fgRuntime.reset();
 #endif
-        g_device.reset(); g_interface.reset();
+        if (ExitRequested() && g_vulkan && !getenv("LO_VK_FULL_EXIT_DESTROY")) {
+            // Process exits via std::_Exit(EXIT_SUCCESS) right after video::Shutdown();
+            // skip slow Vulkan pipeline-library / pipeline-cache / device teardown in the ICD.
+            LOG_INFO("video: fast Vulkan process exit (releasing device/interface for OS cleanup)");
+            (void)g_device.release();
+            (void)g_interface.release();
+        } else {
+            g_device.reset();
+            g_interface.reset();
+        }
         g_submissionState = {}; g_stopReported = false;
         g_presentProgress.ResetSubmissions();
         g_presentPending = false;
