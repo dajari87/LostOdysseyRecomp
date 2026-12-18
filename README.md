@@ -13,6 +13,10 @@ An unofficial Windows x64 fork of **[freefrank’s Lost Odyssey Recomp](https://
 
 ## How the renderer is faster
 
+![Uhra Main Street A/B Benchmark — Stock FreeFrank v1.2.0 vs PC Performance v1.2.0-pc-perf.1](assets/pc-performance/uhra-main-street-ab-benchmark.png)
+
+*60-second identical walk through Uhra Main Street (4K internal → 1440p borderless output, Vulkan, 120 FPS target, 4× shadows, 16× AF, warm caches, no mods, measured externally with Intel PresentMon 2.6.1 on Ryzen 7 7800X3D + Radeon RX 9070 XT). Similar city-scene gains also hold across other cities.*
+
 - **Zero mid-frame occlusion stalls (`Policy::History`):** Defaults to Unreal Engine 3’s previous-frame deferred occlusion path instead of switching to synchronous GPU query readbacks in busy areas, preserving GPU culling while eliminating multi-millisecond mid-frame fence stalls and extra render-pass breaks.
 - **Lower Vulkan command & driver overhead:** Replaces blanket pipeline flushes with tight layout-derived barriers, prevents no-op barriers from breaking active render passes, skips redundant pipeline/viewport/scissor/push-constant/descriptor/dynamic-state binds, batches `vkUpdateDescriptorSets`, and uses 256-set chunked descriptor pools with shared layouts.
 - **Direct3D 12 backend overhaul:** Zero-allocation descriptor-range splitting, redundant root-descriptor bind elision, removal of unnecessary UAV barriers on read/copy states, striped parallel PSO library loading (128 key locks + pre-hashed DXIL bytecode), on-demand fence waiting, and opt-in DRED (`LO_D3D12_DRED=1`).
