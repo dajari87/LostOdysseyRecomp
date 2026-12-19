@@ -1,6 +1,7 @@
 #include <stdafx.h>
 #include <os/logger.h>
 #include "encounter_defer.h"
+#include "hard_mode.h"
 #include <chrono>
 
 // Issue #114. The walking encounter (sub_829E3048) queues a battle in the
@@ -83,7 +84,10 @@ PPC_FUNC(sub_828278A0)
     }
     __imp__sub_828278A0(ctx, base);
     if (ctx.r3.s32 == 0)
+    {
         heldRequest = {caller == WalkingEncounterReturn, id, 0};
+        hard_mode::NoteBattleRequest(caller, id);
+    }
 }
 
 // The other writer of slot 1 (stores phase 1 without the busy check). If it
@@ -94,7 +98,7 @@ PPC_FUNC(sub_82828698)
     for (int i = 0; i < 6; ++i) before[i] = PPC_LOAD_U32(BattleSlot + 4 * i);
     __imp__sub_82828698(ctx, base);
     for (int i = 0; i < 6; ++i)
-        if (PPC_LOAD_U32(BattleSlot + 4 * i) != before[i]) { heldRequest = {}; break; }
+        if (PPC_LOAD_U32(BattleSlot + 4 * i) != before[i]) { heldRequest = {}; hard_mode::NoteBattleSlotOverwrite(); break; }
 }
 
 PPC_FUNC(sub_8231F5E0)

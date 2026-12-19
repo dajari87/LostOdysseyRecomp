@@ -199,6 +199,10 @@ struct Config
     uint32_t fastForwardRate = 2;
     bool fastForwardKeepAudioPitch = true;
     uint32_t menuAnimationRate = 1; // Debug-only camp-menu transitions: 1 Normal, 2 Fast, 4 Faster.
+    uint32_t difficulty = 0; // 0 Normal, 1 Hard, 2 Dynamic Hard. Applied on the next battle.
+    uint32_t dynamicHardIntensity = 100; // 50..100 adapted Hard Mode intensity for Dynamic Hard.
+    uint32_t dynamicHardLastFailBattle = 0;
+    uint32_t dynamicHardLastFailCount = 0;
     bool operator==(const Config &) const = default;
 };
 Config GetConfig();
@@ -221,6 +225,10 @@ bool SaveFastForward(bool enabled, uint32_t mode, uint32_t rate, bool keepAudioP
 bool SaveMenuAnimationRate(uint32_t rate);
 // Cheap, thread-safe read for the camp-menu tween hook.
 uint32_t MenuAnimationRate();
+bool SaveDifficulty(uint32_t difficulty);
+bool SaveDynamicHardState(uint32_t intensityPct, uint32_t lastFailBattle, uint32_t lastFailCount);
+// Lock-free read for battle PPC hooks (0 Normal, 1 Hard, 2 Dynamic Hard).
+uint32_t BattleDifficulty();
 bool SaveAudioOutput(uint32_t output);
 // The player moved the window to another display (Win+Shift+arrow, dragging):
 // saves only the display choice, merged with the persisted settings.

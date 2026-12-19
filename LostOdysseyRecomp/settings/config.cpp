@@ -15,6 +15,7 @@ namespace
 {
 std::mutex mutex;
 std::atomic<uint32_t> menuAnimationRate{1};
+std::atomic<uint32_t> battleDifficulty{0};
 // One settings.ini line: no line breaks, bounded like the adapter/display names it stores.
 std::string TextValue(std::string text)
 {
@@ -110,6 +111,9 @@ Config Validate(Config value)
         value.fastForwardRate = 2;
     if (std::find(std::begin(MenuAnimationRates), std::end(MenuAnimationRates), value.menuAnimationRate) == std::end(MenuAnimationRates))
         value.menuAnimationRate = 1;
+    if (value.difficulty > 2) value.difficulty = 0;
+    value.dynamicHardIntensity = std::clamp(value.dynamicHardIntensity, 50u, 100u);
+    if (value.dynamicHardLastFailCount > 10) value.dynamicHardLastFailCount = 10;
     if (value.uiLanguage >= std::size(UiLanguageNames))
         value.uiLanguage = 0;
     if (GameLanguageIds[GameLanguageIndex(value.gameLanguage)] != value.gameLanguage)
@@ -337,6 +341,14 @@ Config Read()
             value.fastForwardKeepAudioPitch = number == 1;
         else if (key == "menu_animation_rate")
             value.menuAnimationRate = number;
+        else if (key == "difficulty")
+            value.difficulty = number;
+        else if (key == "dynamic_hard_intensity")
+            value.dynamicHardIntensity = number;
+        else if (key == "dynamic_hard_last_fail_battle")
+            value.dynamicHardLastFailBattle = number;
+        else if (key == "dynamic_hard_last_fail_count")
+            value.dynamicHardLastFailCount = number;
         else if (key == "audio_output")
             value.audioOutput = number;
         else if (key == "audio_matrix_rear")
@@ -373,6 +385,7 @@ Config &Current()
     static Config config = [] {
         auto value = Read();
         menuAnimationRate.store(value.menuAnimationRate, std::memory_order_relaxed);
+        battleDifficulty.store(value.difficulty, std::memory_order_relaxed);
         gpu::loading::SetMode(value.loadingTransitions);
         return value;
     }();
@@ -442,6 +455,10 @@ void PreviewConfig(const Config &value)
     merged.battleExpDouble = Current().battleExpDouble;
     CopyFastForward(merged, Current());
     merged.menuAnimationRate = Current().menuAnimationRate;
+    merged.difficulty = Current().difficulty;
+    merged.dynamicHardIntensity = Current().dynamicHardIntensity;
+    merged.dynamicHardLastFailBattle = Current().dynamicHardLastFailBattle;
+    merged.dynamicHardLastFailCount = Current().dynamicHardLastFailCount;
     merged.audioOutput = Current().audioOutput;
     Current() = merged;
     gpu::loading::SetMode(merged.loadingTransitions);
@@ -534,7 +551,11 @@ static bool WriteConfig(const Config &value)
            << "\nfast_forward_button=" << value.fastForwardButton
            << "\nfast_forward_rate=" << value.fastForwardRate
            << "\nfast_forward_keep_pitch=" << (value.fastForwardKeepAudioPitch ? 1 : 0)
-           << "\nmenu_animation_rate=" << value.menuAnimationRate << '\n';
+           << "\nmenu_animation_rate=" << value.menuAnimationRate
+           << "\ndifficulty=" << value.difficulty
+           << "\ndynamic_hard_intensity=" << value.dynamicHardIntensity
+           << "\ndynamic_hard_last_fail_battle=" << value.dynamicHardLastFailBattle
+           << "\ndynamic_hard_last_fail_count=" << value.dynamicHardLastFailCount << '\n';
     output.flush();
     if (!output)
         return false;
@@ -563,6 +584,10 @@ bool SaveConfig(const Config &requested)
     value.battleExpDouble = Current().battleExpDouble;
     CopyFastForward(value, Current());
     value.menuAnimationRate = Current().menuAnimationRate;
+    value.difficulty = Current().difficulty;
+    value.dynamicHardIntensity = Current().dynamicHardIntensity;
+    value.dynamicHardLastFailBattle = Current().dynamicHardLastFailBattle;
+    value.dynamicHardLastFailCount = Current().dynamicHardLastFailCount;
     value.audioOutput = Current().audioOutput;
     if (!WriteConfig(value)) return false;
     Current() = value;
@@ -672,5 +697,35 @@ uint32_t MenuAnimationRate()
 {
     Current(); // Initialize the persisted choice once before reading its atomic mirror.
     return menuAnimationRate.load(std::memory_order_relaxed);
+}
+bool SaveDifficulty(uint32_t difficulty)
+{
+    std::lock_guard lock(mutex);
+    auto persisted = Read();
+    persisted.difficulty = difficulty <= 2 ? difficulty : 0;
+    persisted = Validate(persisted);
+    if (!WriteConfig(persisted)) return false;
+    Current().difficulty = persisted.difficulty;
+    battleDifficulty.store(persisted.difficulty, std::memory_order_relaxed);
+    return true;
+}
+bool SaveDynamicHardState(uint32_t intensityPct, uint32_t lastFailBattle, uint32_t lastFailCount)
+{
+    std::lock_guard lock(mutex);
+    auto persisted = Read();
+    persisted.dynamicHardIntensity = std::clamp(intensityPct, 50u, 100u);
+    persisted.dynamicHardLastFailBattle = lastFailBattle;
+    persisted.dynamicHardLastFailCount = std::min(lastFailCount, 10u);
+    persisted = Validate(persisted);
+    if (!WriteConfig(persisted)) return false;
+    Current().dynamicHardIntensity = persisted.dynamicHardIntensity;
+    Current().dynamicHardLastFailBattle = persisted.dynamicHardLastFailBattle;
+    Current().dynamicHardLastFailCount = persisted.dynamicHardLastFailCount;
+    return true;
+}
+uint32_t BattleDifficulty()
+{
+    Current();
+    return battleDifficulty.load(std::memory_order_relaxed);
 }
 } // namespace settings

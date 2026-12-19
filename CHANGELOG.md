@@ -1,5 +1,12 @@
 # PC Performance Edition changes
 
+## v1.2.0-pc-perf.2
+
+- Added optional **Strategic Hard Mode** and adaptive **Dynamic Hard** under **Settings → Gameplay → Difficulty** (`Normal` / `Hard` / `Dynamic Hard`, defaults to `Normal` — original Xbox 360 balance). Includes progressive Disc 1–4 enemy scaling, targeted boss tuning, Lv 85+ superboss exemptions, party-only anti-cheese rules, and the *Persistence* mid-battle equipment-swap fix. See [HARD_MODE.md](HARD_MODE.md).
+- Updated `menu_flow_test.cpp` for the new Gameplay → Difficulty row (`GameRowCount == 11`).
+
+## v1.2.0-pc-perf.1
+
 - Vulkan now exits to desktop immediately after draining GPU work and flushing pipeline recipes and driver caches (set `LO_VK_FULL_EXIT_DESTROY=1` to force full ICD object teardown).
 - Deferred rarely used Vulkan shader modules during first-launch shader preparation, matching warm starts.
 - Added optional one-time upstream shader pack downloads from freefrank’s GitHub release on Windows (disable with `LO_SHADER_PACK_DOWNLOAD=0` or `-DLO_ENABLE_UPSTREAM_SHADER_PACKS=OFF`).

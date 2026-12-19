@@ -23,6 +23,7 @@
 #include <stdafx.h>
 #include "language_trace.h"
 #include <apu/audio.h>
+#include <patches/hard_mode.h>
 #if !defined(LO_OFFLINE_BUILD) || defined(LO_ENABLE_UPSTREAM_SHADER_PACKS)
 #include <updater/shader_pack_download.h>
 #endif
@@ -1430,6 +1431,9 @@ void Publish(uint8_t *base, uint32_t config)
         addChoices(L"Confirmation button", L"確認按鍵", {L"A / B", L"B / A"},
                    (flags & 0x02000000) ? 1 : 0);
         next.rows.back().controllerButtons = true;
+        addChoices(L"Difficulty", L"難度",
+                   {Tr(L"Normal", L"普通"), Tr(L"Hard", L"困難"), Tr(L"Dynamic Hard", L"動態困難")},
+                   edit.difficulty);
         addAction(L"Controls", L"按鍵設定", Tr(L"Open", L"開啟"));
         next.rows.back().pageEntry = true;
         addAction(L"Restore game defaults", L"恢復遊戲預設設定", Tr(L"Restore", L"恢復"));
@@ -1714,6 +1718,19 @@ void Publish(uint8_t *base, uint32_t config)
     if (status.empty() && (flags & 0x02000000))
         next.help = Tr(L"LB / RB: category     D-pad: select / change     B: confirm     A: back",
                        L"LB / RB：分類     方向鍵：選擇 / 調整     B：確認     A：返回");
+    if (tab == 0 && row == GameDifficultyRow && status.empty())
+    {
+        if (edit.difficulty == 0)
+            next.help = Tr(L"Original Xbox 360 battle balance. Takes effect from the next battle.",
+                           L"原始 Xbox 360 戰鬥平衡。自下一場戰鬥起生效。");
+        else if (edit.difficulty == 1)
+            next.help = Tr(L"Stronger Disc 2-4 foes, faster bosses, and anti-cheese rules. Next battle.",
+                           L"強化後期敵人、Boss 速度與防漏洞規則。自下一場戰鬥起生效。");
+        else
+            next.help = std::wstring(Tr(L"Adaptive Hard Mode: eases back toward Normal after repeat defeats.",
+                                        L"動態困難模式：連續戰敗時自動緩和難度，連勝後回升。")) +
+                        L" (" + std::to_wstring(hard_mode::CurrentDynamicIntensityPct()) + L"%)";
+    }
     if (tab == 0 && row == GameControlsRow)
         next.help = Tr(L"Button prompts, vibration, and the controller and keyboard buttons.",
                        L"按鍵提示、震動，以及控制器與鍵盤的按鍵配置。");
@@ -3625,6 +3642,12 @@ PPC_FUNC(sub_822F19B0)
                 PPC_STORE_U32(config + 4, PPC_LOAD_U32(config + 4) ^ masks[row]);
             }
             changed = true;
+        }
+        else if (tab == 0 && row == GameDifficultyRow)
+        {
+            edit.difficulty = cycle(edit.difficulty, 3);
+            if (!SaveDifficulty(edit.difficulty))
+                status = Tr(L"Could not save settings.", L"無法儲存設定。");
         }
         else if (tab == 1 && row == AudioOutputRow)
         {

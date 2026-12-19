@@ -42,9 +42,11 @@ namespace settings {
 Config MenuFlowGetConfig();
 bool MenuFlowSaveConfig(const Config&);
 bool MenuFlowSaveAudioOutput(uint32_t);
+bool MenuFlowSaveDifficulty(uint32_t);
 void MenuFlowPreviewConfig(const Config&);
 inline uint32_t GameLanguage() { return 1; }
 }
+namespace hard_mode { uint32_t CurrentDynamicIntensityPct() { return 100; } }
 namespace gpu::video {
 uint64_t MenuFlowBeginDisplayChange(const settings::Config&);
 DisplayChangeResult MenuFlowQueryDisplayChange(uint64_t);
@@ -64,6 +66,7 @@ namespace settings::achievements_page { std::vector<Item> MenuFlowAchievementIte
 #define GetConfig MenuFlowGetConfig
 #define SaveConfig MenuFlowSaveConfig
 #define SaveAudioOutput MenuFlowSaveAudioOutput
+#define SaveDifficulty MenuFlowSaveDifficulty
 #define PreviewConfig MenuFlowPreviewConfig
 #define BeginDisplayChange MenuFlowBeginDisplayChange
 #define QueryDisplayChange MenuFlowQueryDisplayChange
@@ -84,6 +87,7 @@ namespace settings::achievements_page { std::vector<Item> MenuFlowAchievementIte
 #undef GetConfig
 #undef SaveConfig
 #undef SaveAudioOutput
+#undef SaveDifficulty
 #undef PreviewConfig
 #undef BeginDisplayChange
 #undef QueryDisplayChange
@@ -304,6 +308,13 @@ bool settings::MenuFlowSaveAudioOutput(uint32_t output)
     ++saves;
     if (saveFails) return false;
     currentConfig.audioOutput = diskConfig.audioOutput = output;
+    return true;
+}
+bool settings::MenuFlowSaveDifficulty(uint32_t difficulty)
+{
+    ++saves;
+    if (saveFails) return false;
+    currentConfig.difficulty = diskConfig.difficulty = difficulty;
     return true;
 }
 extern "C" int SDLCALL MenuFlowPushEvent(SDL_Event* event)
@@ -2590,13 +2601,14 @@ int main(int argc, char** argv)
             settings::edit.uiLanguage = 0;
             settings::pending = 0; Tick(base);
             const auto& rows = settings::snapshot.rows;
-            Require(settings::GameRowCount == 10 && rows.size() == size_t(settings::GameRowCount) &&
+            Require(settings::GameRowCount == 11 && rows.size() == size_t(settings::GameRowCount) &&
+                    rows[settings::GameDifficultyRow].name == L"Difficulty" &&
                     rows[settings::GameControlsRow].name == L"Controls" && rows[settings::GameControlsRow].value == L"Open" &&
                     rows[settings::GameControlsRow].pageEntry &&
                     rows[settings::GameRestoreRow].name == L"Restore game defaults" &&
                     settings::graphics_menu::IsAction(0, settings::GameControlsRow) &&
                     settings::snapshot.help == L"Button prompts, vibration, and the controller and keyboard buttons.",
-                    "Gameplay has ten rows: the retail settings, Controls, Restore and Quit");
+                    "Gameplay has eleven rows: the retail settings, Difficulty, Controls, Restore and Quit");
             settings::pending = 8; Tick(base);
             Require(!settings::controlsOpen, "right does not open the Controls page");
             settings::pending = 0x1000; Tick(base);
@@ -3597,23 +3609,23 @@ int main(int argc, char** argv)
             const uint32_t textSpeed = PPC_LOAD_U32(ConfigData), flags = PPC_LOAD_U32(ConfigData + 4);
             const unsigned beforeApplies = applies, beforeDefaults = defaultsCalls, beforeRequests = mainMenuRequests;
             settings::pending = 0; Tick(base);
-            Require(settings::row == settings::GameControlsRow, "title mode focuses the first visible Gameplay row");
+            Require(settings::row == settings::GameDifficultyRow, "title mode focuses the first visible Gameplay row");
             for (int r = 0; r < settings::GameRowCount; ++r)
-                Require(settings::snapshot.rows[size_t(r)].hidden == (r != settings::GameControlsRow),
+                Require(settings::snapshot.rows[size_t(r)].hidden == (r != settings::GameDifficultyRow && r != settings::GameControlsRow),
                         "title mode hides the retail options, Restore and Quit");
             settings::pending = 1; Tick(base);
             Require(settings::row == settings::GameControlsRow, "Up wraps past the hidden rows");
             settings::pending = 2; Tick(base);
-            Require(settings::row == settings::GameControlsRow, "Down wraps past the hidden rows");
+            Require(settings::row == settings::GameDifficultyRow, "Down wraps past the hidden rows");
             settings::row = settings::GameRestoreRow;
             settings::PointerClick(100, 150 + 20, false); Tick(base);
-            Require(settings::row == settings::GameControlsRow, "the first list slot is Controls");
+            Require(settings::row == settings::GameDifficultyRow, "the first list slot is Difficulty");
             // A stale focus on a hidden row edits nothing and moves to a visible row.
             for (int r : {0, settings::GameRetailRowCount - 1, settings::GameRestoreRow, settings::GameMainMenuRow})
             {
                 settings::row = r;
                 settings::pending = 8; Tick(base);
-                Require(settings::row == settings::GameControlsRow, "focus leaves a hidden row");
+                Require(settings::row == settings::GameDifficultyRow, "focus leaves a hidden row");
                 settings::row = r;
                 settings::pending = 0x1000; Tick(base);
             }
@@ -3672,10 +3684,10 @@ int main(int argc, char** argv)
             Require(!settings::brightnessOpen && settings::active, "B leaves the brightness page");
             settings::pending = 0x100; Tick(base);
             settings::pending = 0x100; Tick(base);
-            Require(settings::tab == 0 && settings::row == settings::GameControlsRow, "back on Gameplay's first visible row");
+            Require(settings::tab == 0 && settings::row == settings::GameDifficultyRow, "back on Gameplay's first visible row");
             settings::pending = 0x200; Tick(base);
             settings::pending = 0x100; Tick(base);
-            Require(settings::tab == 0 && settings::row == settings::GameControlsRow, "a tab switch lands on a visible row");
+            Require(settings::tab == 0 && settings::row == settings::GameDifficultyRow, "a tab switch lands on a visible row");
             settings::pending = 0x2000; Tick(base);
             Require(settings::closing && !settings::active && applies == beforeApplies + 1,
                     "Back closes with the usual apply");
@@ -3683,7 +3695,7 @@ int main(int argc, char** argv)
             Poll(0, true); Poll(0, false);
             Require(PPC_LOAD_U32(Menu + 4) == 1 && !settings::titleEntry, "the idle task ends title mode");
             PPC_STORE_U32(Menu + 4, 4); Tick(base); Poll(0, true);
-            Require(settings::active && settings::row == settings::GameControlsRow &&
+            Require(settings::active && settings::row == settings::GameDifficultyRow &&
                     std::none_of(settings::snapshot.rows.begin(), settings::snapshot.rows.end(),
                                  [](const settings::MenuRow& row) { return row.hidden; }) &&
                     mainMenuRequests == beforeRequests,

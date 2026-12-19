@@ -10,6 +10,7 @@ An unofficial Windows x64 fork of **[freefrank’s Lost Odyssey Recomp](https://
 - **Less online integration.** No auto-updater, no telemetry, no Discord Rich Presence, and no log uploaders. Works completely offline, or optionally offers a one-time download of [freefrank’s upstream shader packs](https://github.com/freefrank/LostOdysseyRecomp/releases/tag/shader-packs) on first launch so you don’t have to compile shaders locally. [Privacy details](PRIVACY.md)
 - **Automatic CPU optimization.** One launcher (**LostOdysseyRecomp.exe**) detects your CPU at startup and runs the best build for your hardware: AMD Zen 4 (AVX-512), AVX2 (`x86-64-v3`), or Compatibility (`x86-64-v2`).
 - **Modern graphics & upstream features.** Keeps NVIDIA DLSS, AMD FSR, and Intel XeSS upscaling and frame generation on supported GPUs, high frame-rate modes (30, 60, 90, and 120 FPS), the multi-disc/DLC importer, and mod support.
+- **Optional Strategic Hard Mode & Dynamic Hard (testing).** Choose **Normal**, **Hard**, or adaptive **Dynamic Hard** under **Settings → Gameplay → Difficulty** for a smoother Disc 1–4 challenge curve, boss-specific tuning, and anti-cheese rules (Normal stays 100% vanilla). [Hard Mode guide](HARD_MODE.md)
 
 ## How the renderer is faster
 
@@ -27,7 +28,7 @@ An unofficial Windows x64 fork of **[freefrank’s Lost Odyssey Recomp](https://
 
 Extract the full Windows package into one writable folder and run **LostOdysseyRecomp.exe**. Keep all four executables together so automatic CPU selection works.
 
-[System & graphics compatibility](COMPATIBILITY.md) · [Privacy & offline controls](PRIVACY.md) · [Build from source](BUILD-PC.md)
+[System & graphics compatibility](COMPATIBILITY.md) · [Hard Mode guide](HARD_MODE.md) · [Privacy & offline controls](PRIVACY.md) · [Build from source](BUILD-PC.md)
 
 ## Import your game
 

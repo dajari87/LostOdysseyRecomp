@@ -2,6 +2,7 @@
 #include <os/logger.h>
 #include "battle_menu.h"
 #include "opening_state.h"
+#include <patches/hard_mode.h>
 #include <host_ui/host_ui.h>
 
 extern std::atomic<uint32_t> g_presentedSwaps;
@@ -143,5 +144,6 @@ PPC_FUNC(sub_8238A640)
         previousPhase = phase;
     }
     previousTick = now;
+    hard_mode::OnBattleTick(base, core, phase, battleNumber.load(std::memory_order_relaxed));
     __imp__sub_8238A640(ctx, base);
 }

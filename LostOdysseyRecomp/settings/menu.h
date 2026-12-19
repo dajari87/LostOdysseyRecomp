@@ -127,10 +127,11 @@ void PointerDrag(float x, float y, bool held);
 inline constexpr int MenuTabCount = 4;
 // Gameplay tab (0).
 inline constexpr int GameRetailRowCount = 7;
-inline constexpr int GameControlsRow = 7; // opens the Controls page
-inline constexpr int GameRestoreRow = 8;
-inline constexpr int GameMainMenuRow = 9;
-inline constexpr int GameRowCount = 10;
+inline constexpr int GameDifficultyRow = 7; // Normal / Hard / Dynamic Hard
+inline constexpr int GameControlsRow = 8; // opens the Controls page
+inline constexpr int GameRestoreRow = 9;
+inline constexpr int GameMainMenuRow = 10;
+inline constexpr int GameRowCount = 11;
 // Audio tab (1).
 inline constexpr int AudioVoiceRow = 0;
 inline constexpr int AudioMusicRow = 1;
@@ -154,7 +155,7 @@ inline constexpr int SystemShaderBundleRow = 10; // downloads the shader bundle 
 inline constexpr int SystemShaderPreparationRow = 11; // requests startup pipeline preparation
 inline constexpr int SystemSaveRow = 12;
 inline constexpr int SystemRowCount = 13;
-static_assert(GameControlsRow == GameRetailRowCount && GameMainMenuRow + 1 == GameRowCount);
+static_assert(GameDifficultyRow == GameRetailRowCount && GameControlsRow == GameDifficultyRow + 1 && GameMainMenuRow + 1 == GameRowCount);
 static_assert(AudioRearAngleRow + 1 == AudioRowCount && SystemSaveRow + 1 == SystemRowCount);
 // Logical ids for the graphics tab (2). MenuSnapshot::row stores these as int.
 // Count is the tab length, not the on-screen viewport.
